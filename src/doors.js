@@ -116,8 +116,9 @@ export function outboxDoor(topics) {
  *   function of `ctx` returning them. The door adds each one's bookmark.
  * - `deliver({ from, topic, items }, ctx)`: saves the items. It must ignore an
  *   item id it already has. The door moves the bookmark only after it returns,
- *   and only from the bookmark the batch was asked from, using the revision
- *   sampled when that bookmark was read.
+ *   and only from the bookmark the batch was asked from. The compare-and-set
+ *   expects the revision the request carried, or, when the request has none,
+ *   the revision read before `deliver` runs.
  */
 export function inboxDoor({ wants, deliver }) {
   return door(async (first, second) => {
@@ -176,15 +177,18 @@ export function inboxDoor({ wants, deliver }) {
           ...(boundWrite.applied === true && typeof boundWrite.revision === "string" ? { revision: boundWrite.revision } : {}),
         };
       }
+      // A legacy delivery carries no revision. Sample the row before `deliver`
+      // awaits and expect that revision afterwards. Sampling after `deliver`
+      // returns lets a cursor that changed and changed back look current.
+      const sampled = carried === undefined ? await ctx.kv.getVersioned(key) : undefined;
       const saved = Number(await deliver({ from, topic, items }, ctx)) || 0;
       const live = await ctx.kv.getVersioned(key);
       const stored = readStoredBookmark(live?.value);
       const liveRevision = live?.revision ?? null;
-      // The revision from `wants` catches a cursor that changed and changed back before this write.
-      if (carried !== undefined && liveRevision !== carried) {
+      const expected = carried !== undefined ? carried : (sampled?.revision ?? null);
+      if (liveRevision !== expected) {
         return { courier: COURIER_VERSION, saved, moved: false };
       }
-      const expected = carried !== undefined ? carried : liveRevision;
       const rebound = claimed !== null && stored.sender !== null && stored.sender !== claimed;
       let moved = false;
       let revision;

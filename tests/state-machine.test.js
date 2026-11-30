@@ -155,6 +155,61 @@ describe("sender rebind and saved bookmarks", () => {
     expect(rebound.delivered).toBe(1);
     expect(kv.values.get(bookmarkKey)?.value).toEqual({ mark: "1", sender: "outbox-b" });
   });
+
+  test("a v0.1.0 plain string bookmark with no sender or revision is adopted, then delivery continues without loss or duplicates", async () => {
+    const kv = memoryKv();
+    kv.values.set(bookmarkKey, { value: "2" });
+    const saved = [];
+    const writes = [];
+    const compareAndSet = kv.compareAndSet;
+    kv.compareAndSet = async (key, expected, value) => {
+      const result = await compareAndSet(key, expected, value);
+      writes.push({ expected, value, applied: result.applied, revision: result.revision });
+      return result;
+    };
+    const door = inboxDoor({
+      wants: [{ from: "shop", topic: "order.shipped" }],
+      deliver: async ({ items }) => {
+        for (const entry of items) saved.push(entry.id);
+        return items.length;
+      },
+    });
+    const asked = [];
+    let more = false;
+    const runtime = fakeRuntime({
+      "reviews courier/inbox": mount(door, { kv }),
+      "shop courier/outbox": (body) => {
+        asked.push(body.after);
+        if (body.after === "2") return { success: true, data: { courier: 1, items: [item("order-3")], next: "3", more: false } };
+        if (body.after === "3" && more) return { success: true, data: { courier: 1, items: [item("order-4")], next: "4", more: false } };
+        if (body.after === "3" || body.after === "4") return { success: true, data: { courier: 1, items: [], next: body.after, more: false } };
+        return { success: true, data: { courier: 1, items: [item("order-1"), item("order-2")], next: "2", more: false } };
+      },
+    });
+
+    const adopted = await runCourier(runtime);
+    expect(adopted).toMatchObject({ delivered: 1, unfinished: false, problems: [] });
+    expect(asked).toEqual(["2"]);
+    expect(saved).toEqual(["order-3"]);
+    expect(writes[0]).toMatchObject({ expected: null, value: { mark: "2", sender: "shop" }, applied: true });
+    expect(writes[1]).toMatchObject({ value: { mark: "3", sender: "shop" }, applied: true });
+    expect(writes[1].expected).toBe(writes[0].revision);
+    expect(kv.values.get(bookmarkKey)?.value).toEqual({ mark: "3", sender: "shop" });
+
+    more = true;
+    const continued = await runCourier(runtime);
+    expect(continued).toMatchObject({ delivered: 1, unfinished: false, problems: [] });
+    expect(saved).toEqual(["order-3", "order-4"]);
+    expect(kv.values.get(bookmarkKey)?.value).toEqual({ mark: "4", sender: "shop" });
+
+    const quiet = await runCourier(runtime);
+    expect(quiet).toMatchObject({ delivered: 0, unfinished: false, problems: [] });
+    expect(saved).toEqual(["order-3", "order-4"]);
+    expect(asked).toEqual(["2", "3", "4"]);
+    expect(writes).toHaveLength(3);
+    expect(writes[2]).toMatchObject({ value: { mark: "4", sender: "shop" }, applied: true });
+    expect(writes[2].expected).toBe(writes[1].revision);
+  });
 });
 
 describe("cursor acknowledgement and stalled pages", () => {
@@ -223,6 +278,35 @@ describe("cursor acknowledgement and stalled pages", () => {
     });
     expect(delivered.moved).toBe(false);
     expect(kv.values.get(bookmarkKey)?.value).toBe("1");
+    expect(kv.values.get(bookmarkKey)?.revision).toBe("r3");
+  });
+
+  test("a revision-less delivery does not overwrite a bookmark that changes and changes back while deliver awaits", async () => {
+    const kv = memoryKv();
+    kv.values.set(bookmarkKey, { value: "A", revision: "r1" });
+    const door = inboxDoor({
+      wants: [{ from: "shop", topic: "order.shipped" }],
+      deliver: async () => {
+        kv.values.set(bookmarkKey, { value: "B", revision: "r2" });
+        kv.values.set(bookmarkKey, { value: "A", revision: "r3" });
+        await Promise.resolve();
+        return 1;
+      },
+    });
+    const delivered = await door.handler({
+      input: {
+        courier: 1,
+        op: "deliver",
+        from: "shop",
+        topic: "order.shipped",
+        items: [item("stale")],
+        after: "A",
+        next: "9",
+        sender: "shop",
+      },
+    }, { kv });
+    expect(delivered.moved).toBe(false);
+    expect(kv.values.get(bookmarkKey)?.value).toBe("A");
     expect(kv.values.get(bookmarkKey)?.revision).toBe("r3");
   });
 

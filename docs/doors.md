@@ -83,39 +83,100 @@ answers
 { "courier": 1, "op": "wants" }
 ```
 
-answers what it listens to, from which bookmark, and how many items it takes
+answers what it listens to. Each entry names the bookmark, the outbox that
+bookmark was saved for, the row's stored revision, and how many items it takes
 at a time:
 
 ```json
-{ "courier": 1, "wants": [{ "from": "dinkus-commerce", "topic": "order.shipped", "after": "41", "limit": 50 }] }
+{
+  "courier": 1,
+  "wants": [{
+    "from": "dinkus-commerce",
+    "topic": "order.shipped",
+    "after": "41",
+    "sender": "r_gshdrqaldna3r7sn",
+    "revision": "7f3a",
+    "limit": 50
+  }]
+}
 ```
 
-`limit` is 1 to 100, and 50 when it is left out. The courier asks the sender
-for that many and refuses a batch with more.
+- `after` is the bookmark, or `null` when the receiver has none. Its meaning
+  belongs to the sender.
+- `sender` is the outbox id that bookmark was saved for. It is `null` for a
+  plain string bookmark, and for no bookmark. A `wants` answer that omits
+  `sender` is the older contract: the courier keeps `after` and does not send
+  the adoption delivery below.
+- `revision` is the stored revision of the bookmark row, or `null` when that
+  row is missing or has no revision. From `wants`, the courier carries a
+  revision only when it is `null` or a string of at most 128 characters. A
+  `wants` answer that omits `revision` is the older contract: the delivery
+  omits it too.
+- `limit` is 1 to 100, and 50 when it is left out. The courier asks the sender
+  for that many and refuses a batch with more.
+
+When `sender` is `null` and `after` is a bookmark, the courier adopts that
+bookmark before it asks for news. The adoption delivery is empty, and `next`
+equals `after`:
+
+```json
+{
+  "courier": 1, "op": "deliver", "from": "dinkus-commerce", "topic": "order.shipped",
+  "items": [], "after": "41", "next": "41",
+  "sender": "r_gshdrqaldna3r7sn", "revision": "7f3a"
+}
+```
+
+The receiver records `sender` on the bookmark and does not move it. It answers
+
+```json
+{ "courier": 1, "saved": 0, "moved": false, "bound": true, "revision": "8c1b" }
+```
+
+`bound` is `true` only when the bookmark now names that outbox. It is `false`
+when the bookmark is no longer `after`, when it already names a different
+outbox, or when the compare-and-set loses because the stored revision changed.
+The courier then delivers nothing for that topic on this run, and the bookmark
+stays where it was. A bookmark that already names this sender answers
+`bound: true` with its current `revision` and writes nothing. The courier
+carries `revision` from this answer when it is a string or `null`. When the
+answer omits `revision`, the courier keeps the one from `wants`.
 
 Then, for each batch:
 
 ```json
 {
   "courier": 1, "op": "deliver", "from": "dinkus-commerce", "topic": "order.shipped",
-  "items": [], "after": "41", "next": "42"
+  "items": [], "after": "41", "next": "42",
+  "sender": "r_gshdrqaldna3r7sn", "revision": "8c1b"
 }
 ```
 
-answers `{ "courier": 1, "saved": 1, "moved": true }`.
+answers `{ "courier": 1, "saved": 1, "moved": true, "revision": "9d02" }`.
 
-- The receiver ignores an item id it already has.
+- `from` is the name the receiver asked for, so the bookmark key stays stable.
+  `sender` is the outbox id that name resolved to. A legacy delivery may omit
+  `sender`, `revision`, or both.
+- The receiver ignores an item id it already has. `saved` is how many were new.
 - It moves its bookmark to `next` only after the items are saved, and only
-  when its bookmark is still `after` and the stored revision is still the one
-  reported by `wants`. A slower, older run never moves it back, and a cursor
-  that changes and changes back is not treated as the original. `moved` is
-  `false` when the cursor was not applied. The courier stops paging there.
-- The cursor belongs to the outbox the requested name resolved to. Pinning
-  that name to a different outbox starts the new outbox from the beginning.
-  A bookmark saved as a plain string, from before the outbox id was recorded,
-  still resumes for the outbox resolved while that string is adopted.
-- `from` is set by the courier: it is the name the receiver asked for, so the
-  bookmark key stays stable. `sender` on `deliver` is the resolved outbox id.
+  when the bookmark is still `after`. The compare-and-set expects the
+  `revision` on the request. A request that omits `revision` is still
+  accepted: the receiver reads the row's revision before saving the items and
+  expects that one. A slower, older run never moves the bookmark back. A
+  cursor that changes and changes back before the compare-and-set does not
+  match, so the stale run does not overwrite it. `moved` is `false` when the
+  cursor was not applied; the bookmark is unchanged, and that answer omits
+  `revision`. The courier stops paging there and does not continue from
+  `next`.
+- When `moved` is `true`, the answer includes the bookmark row's new
+  `revision` when the receiver has one. The courier sends that revision on
+  the next page. An accepted answer that omits `revision` makes the next page
+  omit it too.
+- The cursor belongs to the outbox the requested name resolved to. When
+  `wants` reports a `sender` other than the outbox just resolved, the courier
+  starts that outbox from the beginning (`after` is `null`). A bookmark saved
+  as a plain string, from before the outbox id was recorded, still resumes
+  for the outbox resolved while that string is adopted.
 - The receiver keeps the time of the last `wants` call, so its admin page can
   say when the courier last came, or that it is missing.
 
@@ -124,9 +185,9 @@ answers `{ "courier": 1, "saved": 1, "moved": true }`.
 1. List every installed plugin (trusted plugins from the site's config and
    Registry plugins) and keep those whose route list has a courier door. The
    store names no plugin.
-2. For each inbox: ask `wants`. For each wanted topic, ask the sender's outbox
-   `since` the bookmark and `deliver` the batch, until the sender says there is
-   no more.
+2. For each inbox: ask `wants`. For each wanted topic, adopt a plain string
+   bookmark when `sender` is `null`, then ask the sender's outbox `since` the
+   bookmark and `deliver` the batch, until the sender says there is no more.
 3. Stop at the run's limits; the next run carries the rest.
 
 A batch that is out of shape (an item over 8 KB, a repeated or missing id, a
