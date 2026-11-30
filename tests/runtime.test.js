@@ -31,6 +31,12 @@ async function reviewsKv(key) {
   return row ? JSON.parse(row.value) : null;
 }
 
+function cursorOf(stored) {
+  if (typeof stored === "string") return stored;
+  if (stored && typeof stored === "object" && typeof stored.mark === "string") return stored.mark;
+  return null;
+}
+
 beforeEach(async () => {
   store = await startStore([shop, reviews, bystander, careless]);
 });
@@ -54,7 +60,7 @@ describe("delivering with nobody signed in", () => {
     const report = await runCourier(store.runtime);
     expect(report).toMatchObject({ receivers: 1, handoffs: 1, delivered: 3, unfinished: false });
     expect(await invites()).toEqual(["order-1:shipment-1", "order-2:shipment-1", "order-3:shipment-1"]);
-    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toBe("3");
+    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toEqual({ mark: "3", sender: SHOP });
   });
 
   test("a second run with nothing new hands nothing over", async () => {
@@ -72,7 +78,22 @@ describe("delivering with nobody signed in", () => {
     const report = await runCourier(store.runtime);
     expect(report.delivered).toBe(2);
     expect(await invites()).toHaveLength(4);
-    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toBe("4");
+    expect(cursorOf(await reviewsKv(`courier:after:${SHOP}:order.shipped`))).toBe("4");
+  });
+
+  test("a bookmark saved as a plain string still resumes and then advances", async () => {
+    const key = `plugin:${REVIEWS}:courier:after:${SHOP}:order.shipped`;
+    await store.runtime.db.insertInto("options").values({
+      name: key,
+      value: JSON.stringify("2"),
+      revision: "legacy-bookmark-1",
+    }).execute();
+    await ship(1, 4);
+    const report = await runCourier(store.runtime);
+    expect(report).toMatchObject({ delivered: 2, unfinished: false });
+    expect(report.problems.filter((problem) => problem.code !== "PUBLIC_DOOR")).toEqual([]);
+    expect(await invites()).toEqual(["order-3:shipment-1", "order-4:shipment-1"]);
+    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toEqual({ mark: "4", sender: SHOP });
   });
 
   test("a backlog moves 50 at a time and stops at the run's limit; the next run carries the rest", async () => {
@@ -99,7 +120,7 @@ describe("delivering with nobody signed in", () => {
       }));
     expect(repeat).toMatchObject({ success: true, data: { courier: 1, saved: 0, moved: false } });
     expect(await invites()).toHaveLength(2);
-    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toBe("2");
+    expect(cursorOf(await reviewsKv(`courier:after:${SHOP}:order.shipped`))).toBe("2");
   });
 
   test("the receiver can tell when the courier last came", async () => {

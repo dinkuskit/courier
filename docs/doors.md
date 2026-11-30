@@ -106,8 +106,16 @@ answers `{ "courier": 1, "saved": 1, "moved": true }`.
 
 - The receiver ignores an item id it already has.
 - It moves its bookmark to `next` only after the items are saved, and only
-  when its bookmark is still `after`. A slower, older run never moves it back.
-- `from` is set by the courier: it is the plugin whose outbox it asked.
+  when its bookmark is still `after` and the stored revision is still the one
+  reported by `wants`. A slower, older run never moves it back, and a cursor
+  that changes and changes back is not treated as the original. `moved` is
+  `false` when the cursor was not applied. The courier stops paging there.
+- The cursor belongs to the outbox the requested name resolved to. Pinning
+  that name to a different outbox starts the new outbox from the beginning.
+  A bookmark saved as a plain string, from before the outbox id was recorded,
+  still resumes for the outbox resolved while that string is adopted.
+- `from` is set by the courier: it is the name the receiver asked for, so the
+  bookmark key stays stable. `sender` on `deliver` is the resolved outbox id.
 - The receiver keeps the time of the last `wants` call, so its admin page can
   say when the courier last came, or that it is missing.
 
@@ -124,7 +132,9 @@ answers `{ "courier": 1, "saved": 1, "moved": true }`.
 A batch that is out of shape (an item over 8 KB, a repeated or missing id, a
 bad time, more items than were asked for) is not delivered, so the receiver's bookmark
 stays where it was. A sender that is not installed is reported as
-`SENDER_MISSING`.
+`SENDER_MISSING`. A page of items that says `more: true` without a new cursor
+leaves the run unfinished and is reported as `STALLED`. An empty page and a
+refused delivery do not spend a handoff.
 
 ### Registry sender resolution
 

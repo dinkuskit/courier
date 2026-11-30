@@ -21,10 +21,14 @@ export default {
     }),
     peek: {
       public: false, permission: "plugins:manage", methods: ["POST"],
-      handler: async (_route, ctx) => ({
-        got: (await ctx.kv.list("got:")).map((entry) => entry.key).sort(),
-        bookmark: (await ctx.kv.get("courier:after:proof-sender:order.shipped")) ?? null,
-      }),
+      handler: async (_route, ctx) => {
+        const stored = await ctx.kv.get("courier:after:proof-sender:order.shipped");
+        const bookmark = typeof stored === "string" ? stored : stored?.mark ?? null;
+        return {
+          got: (await ctx.kv.list("got:")).map((entry) => entry.key).sort(),
+          bookmark,
+        };
+      },
     },
   },
 };

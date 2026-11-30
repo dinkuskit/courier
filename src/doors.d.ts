@@ -10,7 +10,7 @@ export interface CourierDoorContext {
     get<T>(key: string): Promise<T | null>;
     set(key: string, value: unknown): Promise<void>;
     getVersioned<T>(key: string): Promise<{ value: T; revision: string } | null>;
-    compareAndSet(key: string, expectedRevision: string | null, value: unknown): Promise<{ applied: boolean }>;
+    compareAndSet(key: string, expectedRevision: string | null, value: unknown): Promise<{ applied: boolean; revision?: string }>;
   };
 }
 

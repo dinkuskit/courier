@@ -251,14 +251,18 @@ describe("what the courier refuses to carry", () => {
   test("a sender that says 'more' without moving its bookmark does not loop", async () => {
     let asked = 0;
     const runtime = fakeRuntime({
-      "reviews courier/inbox": (body) => (body.op === "wants" ? wantsShop : { success: true, data: { courier: 1, saved: 1 } }),
+      "reviews courier/inbox": (body) => (body.op === "wants"
+        ? { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: "same" }] } }
+        : { success: true, data: { courier: 1, saved: 1, moved: false } }),
       "shop courier/outbox": () => {
         asked += 1;
         return { success: true, data: { courier: 1, items: [item(`x${asked}`)], next: "same", more: true } };
       },
     });
-    await runCourier(runtime);
-    expect(asked).toBe(2);
+    const report = await runCourier(runtime);
+    expect(asked).toBe(1);
+    expect(report.unfinished).toBe(true);
+    expect(report.problems.map((problem) => problem.code)).toEqual(["STALLED"]);
   });
 });
 
@@ -318,9 +322,12 @@ describe("door helpers in a sandboxed plugin", () => {
     const deliver = vi.fn(async ({ items }) => items.length);
     const door = inboxDoor({ wants: [{ from: "shop", topic: "order.shipped" }], deliver });
     const call = (input) => door.handler({ input: { courier: 1, ...input } }, { kv: store });
-    expect(await call({ op: "wants" })).toEqual({ courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: null, limit: 50 }] });
+    expect(await call({ op: "wants" })).toEqual({
+      courier: 1,
+      wants: [{ from: "shop", topic: "order.shipped", after: null, sender: null, revision: null, limit: 50 }],
+    });
     expect(await call({ op: "deliver", from: "shop", topic: "order.shipped", items: [item("a")], after: null, next: "1" }))
-      .toEqual({ courier: 1, saved: 1, moved: true });
+      .toMatchObject({ courier: 1, saved: 1, moved: true });
     // An older run, asked from the empty bookmark, arrives late: its items are offered again, the bookmark stays.
     expect(await call({ op: "deliver", from: "shop", topic: "order.shipped", items: [item("a")], after: null, next: "1" }))
       .toEqual({ courier: 1, saved: 1, moved: false });

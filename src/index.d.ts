@@ -34,7 +34,7 @@ export interface CourierReport {
   receivers: number;
   handoffs: number;
   delivered: number;
-  /** True when the run stopped at its limit with news still waiting. */
+  /** True when news is still waiting: the run hit its limit, a sender stalled, or a cursor write was refused while more news remained. */
   unfinished: boolean;
   problems: CourierProblem[];
 }

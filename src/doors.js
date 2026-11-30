@@ -59,6 +59,26 @@ function bookmarkKey(from, topic) {
   return `${BOOKMARK_PREFIX}${encodeURIComponent(from)}:${encodeURIComponent(topic)}`;
 }
 
+/** A stored cursor. Older rows are a plain string; newer rows also name the outbox they belong to. */
+function readStoredBookmark(value) {
+  if (typeof value === "string") return { mark: value, sender: null };
+  if (isRecord(value) && typeof value.mark === "string" && typeof value.sender === "string" && value.sender.length > 0) {
+    return { mark: value.mark, sender: value.sender };
+  }
+  return { mark: null, sender: null };
+}
+
+function carriedRevision(input) {
+  if (!Object.hasOwn(input, "revision")) return undefined;
+  if (input.revision === null) return null;
+  if (typeof input.revision === "string" && input.revision.length > 0) return input.revision;
+  return undefined;
+}
+
+function claimedSender(input) {
+  return typeof input.sender === "string" && input.sender.length > 0 ? input.sender : null;
+}
+
 const door = (handler) => ({ public: false, permission: "plugins:manage", methods: ["POST"], handler });
 
 /**
@@ -96,7 +116,8 @@ export function outboxDoor(topics) {
  *   function of `ctx` returning them. The door adds each one's bookmark.
  * - `deliver({ from, topic, items }, ctx)`: saves the items. It must ignore an
  *   item id it already has. The door moves the bookmark only after it returns,
- *   and only forward from the bookmark the batch was asked from.
+ *   and only from the bookmark the batch was asked from, using the revision
+ *   sampled when that bookmark was read.
  */
 export function inboxDoor({ wants, deliver }) {
   return door(async (first, second) => {
@@ -108,9 +129,17 @@ export function inboxDoor({ wants, deliver }) {
       const answer = [];
       for (const want of Array.isArray(list) ? list : []) {
         if (!isRecord(want) || typeof want.from !== "string" || typeof want.topic !== "string") continue;
-        const after = await ctx.kv.get(bookmarkKey(want.from, want.topic));
+        const versioned = await ctx.kv.getVersioned(bookmarkKey(want.from, want.topic));
+        const stored = readStoredBookmark(versioned?.value);
         const limit = Number.isInteger(want.limit) ? Math.min(Math.max(want.limit, 1), MAX_ITEMS) : DEFAULT_ITEMS;
-        answer.push({ from: want.from, topic: want.topic, after: typeof after === "string" ? after : null, limit });
+        answer.push({
+          from: want.from,
+          topic: want.topic,
+          after: stored.mark,
+          sender: stored.sender,
+          revision: versioned?.revision ?? null,
+          limit,
+        });
       }
       return { courier: COURIER_VERSION, wants: answer };
     }
@@ -122,15 +151,56 @@ export function inboxDoor({ wants, deliver }) {
         throw refuse("BAD_COURIER_REQUEST", "A delivery needs from, topic and at most 100 items.", 400);
       }
       const key = bookmarkKey(from, topic);
-      const before = await ctx.kv.getVersioned(key);
-      const saved = Number(await deliver({ from, topic, items }, ctx)) || 0;
-      const current = typeof before?.value === "string" ? before.value : null;
-      // A slower, older run never moves the bookmark back: it moves only from the bookmark the batch was asked from.
-      let moved = false;
-      if (current === after && next !== null && next !== after) {
-        moved = (await ctx.kv.compareAndSet(key, before?.revision ?? null, next)).applied;
+      const claimed = claimedSender(input);
+      const carried = carriedRevision(input);
+      // Record which outbox a pre-upgrade string cursor belongs to, without moving it.
+      if (claimed && items.length === 0 && next === after && after !== null) {
+        const live = await ctx.kv.getVersioned(key);
+        const stored = readStoredBookmark(live?.value);
+        const liveRevision = live?.revision ?? null;
+        if (stored.mark !== after || (stored.sender !== null && stored.sender !== claimed)) {
+          return { courier: COURIER_VERSION, saved: 0, moved: false, bound: false };
+        }
+        if (stored.sender === claimed) {
+          return { courier: COURIER_VERSION, saved: 0, moved: false, bound: true, revision: liveRevision };
+        }
+        if (carried !== undefined && liveRevision !== carried) {
+          return { courier: COURIER_VERSION, saved: 0, moved: false, bound: false };
+        }
+        const boundWrite = await ctx.kv.compareAndSet(key, carried !== undefined ? carried : liveRevision, { mark: after, sender: claimed });
+        return {
+          courier: COURIER_VERSION,
+          saved: 0,
+          moved: false,
+          bound: boundWrite.applied === true,
+          ...(boundWrite.applied === true && typeof boundWrite.revision === "string" ? { revision: boundWrite.revision } : {}),
+        };
       }
-      return { courier: COURIER_VERSION, saved, moved };
+      const saved = Number(await deliver({ from, topic, items }, ctx)) || 0;
+      const live = await ctx.kv.getVersioned(key);
+      const stored = readStoredBookmark(live?.value);
+      const liveRevision = live?.revision ?? null;
+      // The revision from `wants` catches a cursor that changed and changed back before this write.
+      if (carried !== undefined && liveRevision !== carried) {
+        return { courier: COURIER_VERSION, saved, moved: false };
+      }
+      const expected = carried !== undefined ? carried : liveRevision;
+      const rebound = claimed !== null && stored.sender !== null && stored.sender !== claimed;
+      let moved = false;
+      let revision;
+      if (rebound) {
+        if (after === null && next !== null && next !== after) {
+          const wrote = await ctx.kv.compareAndSet(key, expected, { mark: next, sender: claimed });
+          moved = wrote.applied === true;
+          if (moved && typeof wrote.revision === "string") revision = wrote.revision;
+        }
+      } else if (next !== null && next !== after && stored.mark === after) {
+        const sender = claimed ?? stored.sender;
+        const wrote = await ctx.kv.compareAndSet(key, expected, sender ? { mark: next, sender } : next);
+        moved = wrote.applied === true;
+        if (moved && typeof wrote.revision === "string") revision = wrote.revision;
+      }
+      return { courier: COURIER_VERSION, saved, moved, ...(typeof revision === "string" ? { revision } : {}) };
     }
     throw refuse("BAD_COURIER_REQUEST", "An inbox answers \"wants\" and \"deliver\".", 400);
   });
