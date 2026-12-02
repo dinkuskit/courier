@@ -302,7 +302,10 @@ export function inboxDoor({ wants, deliver }) {
       if (shouldMove || hadBlocked || loaded.migrated) {
         const applied = await commitLaneState(ctx, loaded, migrationWants, key, after, (state) => {
           const nextAfter = { ...state.after };
-          if (shouldMove) nextAfter[key] = next;
+          if (shouldMove) {
+            delete nextAfter[key];
+            nextAfter[key] = next;
+          }
           const nextBlocked = { ...state.blocked };
           delete nextBlocked[key];
           return { lastVisit: state.lastVisit, after: nextAfter, blocked: nextBlocked };

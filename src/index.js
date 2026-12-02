@@ -251,25 +251,32 @@ function resolveSender(name, outboxSet, registrySlugs, explicitSenders) {
   return { ok: true, id: [...matches][0] };
 }
 
+function peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit) {
+  const topicKey = `${senderId}\u0000${topic}`;
+  if (unknownTopics.has(topicKey)) return { ok: false, code: "UNKNOWN_TOPIC" };
+  const entries = cache.get(`${topicKey}\u0000${after === null ? "\u0001null" : after}`);
+  if (!entries) return null;
+  for (const entry of entries) {
+    if (!entry.outcome.ok) return entry.outcome;
+    const { batch } = entry.outcome;
+    if (entry.limit === limit || (entry.limit >= limit && batch.items.length <= limit) || (entry.limit < limit && !batch.more)) {
+      return entry.outcome;
+    }
+  }
+  return null;
+}
+
 /**
  * Fetches one outbox batch, deduplicating identical `(senderId, topic, after)`
  * reads within the same courier run so multiple listeners share one D1 read.
  */
 async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic, after, limit) {
-  const topicKey = `${senderId}\u0000${topic}`;
-  if (unknownTopics.has(topicKey)) return { ok: false, code: "UNKNOWN_TOPIC" };
+  const cached = peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit);
+  if (cached !== null) return cached;
 
+  const topicKey = `${senderId}\u0000${topic}`;
   const streamKey = `${topicKey}\u0000${after === null ? "\u0001null" : after}`;
   const entries = cache.get(streamKey);
-  if (entries) {
-    for (const entry of entries) {
-      if (!entry.outcome.ok) return entry.outcome;
-      const { batch } = entry.outcome;
-      if (entry.limit === limit || (entry.limit >= limit && batch.items.length <= limit) || (entry.limit < limit && !batch.more)) {
-        return entry.outcome;
-      }
-    }
-  }
 
   const sent = await knock(runtime, senderId, OUTBOX_ROUTE, {
     courier: COURIER_VERSION,
@@ -323,7 +330,7 @@ export async function runCourier(runtime, options = {}) {
   }
 
   const now = Date.now();
-  const queue = [];
+  const slotsByReceiver = [];
   const wantsBody = isKick ? { courier: COURIER_VERSION, op: "wants", kick: true } : { courier: COURIER_VERSION, op: "wants" };
 
   for (const receiver of inboxes) {
@@ -342,44 +349,74 @@ export async function runCourier(runtime, options = {}) {
 
     const explicitPairs = new Set();
     const receiverWants = wants.filter((want) => filterTopic === null || want.topic === filterTopic);
+    const receiverSlots = [];
+
+    // Resolve explicit sender names first so a sibling wildcard want on the same topic skips them.
+    const resolvedExplicit = new Map();
     for (const want of receiverWants) {
       if (want.from === "*") continue;
       const resolved = resolveSender(want.from, senders, registrySlugs, options.senders);
-      if (!resolved.ok) {
-        if (targetSenderId === null || want.from === filterFrom) {
-          problems.push({ plugin: receiver, code: resolved.code, from: want.from, topic: want.topic });
-        }
-        continue;
-      }
-      explicitPairs.add(`${resolved.id}\u0000${want.topic}`);
-      if (targetSenderId !== null && resolved.id !== targetSenderId) continue;
-      if (want.backedOff) continue;
-      queue.push({
-        receiver,
-        senderId: resolved.id,
-        deliverFrom: want.from,
-        topic: want.topic,
-        after: want.after,
-        limit: want.limit,
-        wildcard: false,
-      });
+      resolvedExplicit.set(want, resolved);
+      if (resolved.ok) explicitPairs.add(`${resolved.id}\u0000${want.topic}`);
     }
+
     for (const want of receiverWants) {
-      if (want.from !== "*") continue;
-      const candidates = targetSenderId !== null ? [targetSenderId] : outboxes;
-      for (const senderId of candidates) {
-        if (senderId === receiver || want.blocked.has(senderId) || explicitPairs.has(`${senderId}\u0000${want.topic}`)) continue;
-        queue.push({
-          receiver,
+      if (want.from === "*") {
+        const candidates = targetSenderId !== null ? [targetSenderId] : outboxes;
+        const eligible = new Set();
+        for (const senderId of candidates) {
+          if (senderId === receiver || want.blocked.has(senderId) || explicitPairs.has(`${senderId}\u0000${want.topic}`)) continue;
+          eligible.add(senderId);
+        }
+        // Check unseen senders first, then least-recently-moved senders from `want.cursors` so tail senders never starve across runs.
+        const ordered = [];
+        for (const senderId of eligible) {
+          if (!want.cursors.has(senderId)) ordered.push(senderId);
+        }
+        for (const senderId of want.cursors.keys()) {
+          if (eligible.has(senderId)) ordered.push(senderId);
+        }
+        const slotSenders = ordered.map((senderId) => ({
           senderId,
           deliverFrom: senderId,
-          topic: want.topic,
           after: want.cursors.has(senderId) ? want.cursors.get(senderId) : want.after,
-          limit: want.limit,
           wildcard: true,
+        }));
+        if (slotSenders.length > 0) {
+          receiverSlots.push({ receiver, topic: want.topic, limit: want.limit, senders: slotSenders });
+        }
+      } else {
+        const resolved = resolvedExplicit.get(want);
+        if (!resolved.ok) {
+          if (targetSenderId === null || want.from === filterFrom) {
+            problems.push({ plugin: receiver, code: resolved.code, from: want.from, topic: want.topic });
+          }
+          continue;
+        }
+        if (targetSenderId !== null && resolved.id !== targetSenderId) continue;
+        if (want.backedOff) continue;
+        receiverSlots.push({
+          receiver,
+          topic: want.topic,
+          limit: want.limit,
+          senders: [{ senderId: resolved.id, deliverFrom: want.from, after: want.after, wildcard: false }],
         });
       }
     }
+    if (receiverSlots.length > 0) slotsByReceiver.push(receiverSlots);
+  }
+
+  // Interleave declared wants across receivers so no single receiver monopolizes the front of the queue.
+  const queue = [];
+  for (let depth = 0; ; depth += 1) {
+    let added = false;
+    for (const receiverSlots of slotsByReceiver) {
+      if (depth < receiverSlots.length) {
+        queue.push(receiverSlots[depth]);
+        added = true;
+      }
+    }
+    if (!added) break;
   }
 
   let budget = limits.handoffsPerRun;
@@ -387,57 +424,77 @@ export async function runCourier(runtime, options = {}) {
   const unknownTopics = new Set();
 
   for (let index = 0; index < queue.length; index += 1) {
-    // Only handoffs spend the budget, so lanes with nothing new never hold up the ones after them.
-    if (budget <= 0) {
-      report.unfinished = true;
-      break;
-    }
-    const lane = queue[index];
-    const polled = await pollOutbox(
-      runtime,
-      outboxCache,
-      unknownTopics,
-      limits,
-      lane.senderId,
-      lane.topic,
-      lane.after,
-      lane.limit,
-    );
-    if (!polled.ok) {
-      if (!(lane.wildcard && polled.code === "UNKNOWN_TOPIC")) {
-        problems.push({ plugin: lane.senderId, code: polled.code, route: OUTBOX_ROUTE, topic: lane.topic });
+    const slot = queue[index];
+    while (slot.senders.length > 0) {
+      const sub = slot.senders[0];
+      // Only handoffs spend the budget; if budget is 0, still clear already-cached empty senders in memory.
+      if (budget <= 0) {
+        const cached = peekCachedOutbox(outboxCache, unknownTopics, sub.senderId, slot.topic, sub.after, slot.limit);
+        if (
+          cached !== null &&
+          ((cached.ok && cached.batch.items.length === 0 && cached.batch.next === sub.after) ||
+            (!cached.ok && sub.wildcard && cached.code === "UNKNOWN_TOPIC"))
+        ) {
+          slot.senders.shift();
+          continue;
+        }
+        report.unfinished = true;
+        return report;
       }
-      continue;
-    }
-    const { batch } = polled;
-    if (batch.items.length === 0 && batch.next === lane.after) continue;
+      const polled = await pollOutbox(
+        runtime,
+        outboxCache,
+        unknownTopics,
+        limits,
+        sub.senderId,
+        slot.topic,
+        sub.after,
+        slot.limit,
+      );
+      if (!polled.ok) {
+        if (!(sub.wildcard && polled.code === "UNKNOWN_TOPIC")) {
+          problems.push({ plugin: sub.senderId, code: polled.code, route: OUTBOX_ROUTE, topic: slot.topic });
+        }
+        slot.senders.shift();
+        continue;
+      }
+      const { batch } = polled;
+      if (batch.items.length === 0 && batch.next === sub.after) {
+        slot.senders.shift();
+        continue;
+      }
 
-    budget -= 1;
-    const given = await knock(runtime, lane.receiver, INBOX_ROUTE, {
-      courier: COURIER_VERSION,
-      op: "deliver",
-      from: lane.deliverFrom,
-      topic: lane.topic,
-      items: batch.items,
-      after: lane.after,
-      next: batch.next,
-    });
-    if (!given.ok) {
-      problems.push({ plugin: lane.receiver, code: given.code, route: INBOX_ROUTE, from: lane.deliverFrom, topic: lane.topic });
-      continue;
-    }
-    report.handoffs += 1;
-    if (given.data.moved === false) {
-      const saved = Number.isInteger(given.data.saved) && given.data.saved > 0 ? given.data.saved : 0;
-      report.delivered += saved;
-      continue;
-    }
-    report.delivered += batch.items.length;
-    // A sender that says "more" without moving its bookmark would loop; the rest waits for the next run.
-    const moved = batch.next !== lane.after;
-    lane.after = batch.next;
-    if (batch.more && batch.next !== null && moved) {
-      queue.push(lane);
+      budget -= 1;
+      slot.senders.shift();
+      const given = await knock(runtime, slot.receiver, INBOX_ROUTE, {
+        courier: COURIER_VERSION,
+        op: "deliver",
+        from: sub.deliverFrom,
+        topic: slot.topic,
+        items: batch.items,
+        after: sub.after,
+        next: batch.next,
+      });
+      if (!given.ok) {
+        problems.push({ plugin: slot.receiver, code: given.code, route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
+      } else {
+        report.handoffs += 1;
+        if (given.data.moved === false) {
+          const saved = Number.isInteger(given.data.saved) && given.data.saved > 0 ? given.data.saved : 0;
+          report.delivered += saved;
+        } else {
+          report.delivered += batch.items.length;
+          // A sender that says "more" without moving its bookmark would loop; the rest waits for the next run.
+          const moved = batch.next !== sub.after;
+          sub.after = batch.next;
+          if (batch.more && batch.next !== null && moved) {
+            slot.senders.push(sub);
+          }
+        }
+      }
+      // Yield after one handoff on this `(receiver, want)` slot so later subscriptions get their turn.
+      if (slot.senders.length > 0) queue.push(slot);
+      break;
     }
   }
   return report;

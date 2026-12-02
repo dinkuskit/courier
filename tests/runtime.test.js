@@ -306,6 +306,68 @@ describe("delivering with nobody signed in", () => {
       .where("plugin_id", "=", "test-katana").where("collection", "=", "processed").execute();
     expect(processedRows.map((r) => r.id).sort()).toEqual(["paid-42", "paid-43", "ship-80", "ship-81"]);
   });
+
+  test("real runtime fairness: a wildcard receiver with multiple active senders yields after one batch so a later receiver gets its turn", async () => {
+    await store.stop();
+    const makeSender = (id, itemId) => definePlugin({
+      id,
+      version: "1.0.0",
+      routes: {
+        "courier/outbox": outboxDoor({
+          "order.shipped": async ({ after }) => (after === null
+            ? { items: [{ id: itemId, at: "2026-11-22T12:00:01.000Z", data: { orderId: itemId } }], next: "1", more: false }
+            : { items: [], next: after, more: false }),
+        }),
+      },
+    });
+    const deliveryOrder = [];
+    const alphaWildcard = definePlugin({
+      id: "a-wildcard",
+      version: "1.0.0",
+      routes: {
+        "courier/inbox": inboxDoor({
+          wants: [{ from: "*", topic: "order.shipped" }],
+          deliver: async ({ from, items }) => {
+            deliveryOrder.push(`a-wildcard<-${from}`);
+            return items.length;
+          },
+        }),
+      },
+    });
+    const zedExplicit = definePlugin({
+      id: "z-explicit",
+      version: "1.0.0",
+      routes: {
+        "courier/inbox": inboxDoor({
+          wants: [{ from: "sender-1", topic: "order.shipped" }],
+          deliver: async ({ from, items }) => {
+            deliveryOrder.push(`z-explicit<-${from}`);
+            return items.length;
+          },
+        }),
+      },
+    });
+    store = await startStore([
+      makeSender("sender-1", "ord-1"),
+      makeSender("sender-2", "ord-2"),
+      makeSender("sender-3", "ord-3"),
+      alphaWildcard,
+      zedExplicit,
+    ]);
+
+    const first = await runCourier(store.runtime, { limits: { handoffsPerRun: 2 } });
+    expect(first).toMatchObject({ receivers: 2, handoffs: 2, delivered: 2, unfinished: true, problems: [] });
+    expect(deliveryOrder).toEqual(["a-wildcard<-sender-1", "z-explicit<-sender-1"]);
+
+    const rest = await runCourier(store.runtime, { limits: { handoffsPerRun: 2 } });
+    expect(rest).toMatchObject({ receivers: 2, handoffs: 2, delivered: 2, unfinished: false, problems: [] });
+    expect(deliveryOrder).toEqual([
+      "a-wildcard<-sender-1",
+      "z-explicit<-sender-1",
+      "a-wildcard<-sender-2",
+      "a-wildcard<-sender-3",
+    ]);
+  });
 });
 
 describe("only the store can use the doors", () => {

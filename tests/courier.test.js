@@ -449,6 +449,33 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
     expect((await courierStatus({ kv: zStore })).state).toBe("visiting");
   });
 
+  test("gives later receivers a turn before a wildcard want exhausts the handoff budget across 20 active senders", async () => {
+    const deliveredTo = [];
+    const senderRoutes = Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => {
+        const id = `s-${String(i + 1).padStart(2, "0")}`;
+        return [`${id} courier/outbox`, () => ({ success: true, data: { courier: 1, items: [item(`${id}-1`)], next: "1", more: false } })];
+      }),
+    );
+    const runtime = fakeRuntime({
+      ...senderRoutes,
+      "a-analytics courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "*", topic: "order.paid" }],
+        deliver: async ({ from, items }) => { deliveredTo.push(`a-analytics<-${from}`); return items.length; },
+      }), countedKv()),
+      "z-accounting courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "s-01", topic: "order.paid" }],
+        deliver: async ({ from, items }) => { deliveredTo.push(`z-accounting<-${from}`); return items.length; },
+      }), countedKv()),
+    });
+
+    const report = await runCourier(runtime);
+    expect(report).toMatchObject({ receivers: 2, handoffs: 20, delivered: 20, unfinished: true, problems: [] });
+    // Pass 1 gives a-analytics 1 batch (s-01), then immediately gives z-accounting its batch (s-01) before a-analytics drains s-02..s-19.
+    expect(deliveredTo.slice(0, 3)).toEqual(["a-analytics<-s-01", "z-accounting<-s-01", "a-analytics<-s-02"]);
+    expect(deliveredTo.includes("z-accounting<-s-01")).toBe(true);
+  });
+
   test("stops paging a lane when deliver answers moved: false instead of burning the handoff budget", async () => {
     let outboxReads = 0;
     const runtime = fakeRuntime({
