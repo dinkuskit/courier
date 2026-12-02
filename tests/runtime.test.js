@@ -3,10 +3,12 @@
  * plugins in ./fixtures.js. "Outside" requests go through EmDash's production
  * plugin-route policy boundary, the same code the site's HTTP route runs.
  */
+import { definePlugin } from "emdash";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { findDoors, runCourier } from "../src/index.js";
-import { courierStatus } from "../src/doors.js";
+import { INBOX_STATE_KEY, courierStatus, inboxDoor } from "../src/doors.js";
+import { courierKick } from "../src/store.js";
 import { admin, bystander, careless, REVIEWS, reviews, SHOP, shop } from "./fixtures.js";
 import { startStore } from "./harness.js";
 
@@ -31,6 +33,11 @@ async function reviewsKv(key) {
   return row ? JSON.parse(row.value) : null;
 }
 
+async function reviewsBookmark(from = SHOP, topic = "order.shipped") {
+  const state = await reviewsKv(INBOX_STATE_KEY);
+  return state?.after?.[`${encodeURIComponent(from)}:${encodeURIComponent(topic)}`] ?? null;
+}
+
 beforeEach(async () => {
   store = await startStore([shop, reviews, bystander, careless]);
 });
@@ -49,12 +56,15 @@ describe("finding the doors", () => {
 });
 
 describe("delivering with nobody signed in", () => {
-  test("hands shipped orders to the receiver and moves its bookmark", async () => {
+  test("hands shipped orders to the receiver and moves its bookmark in one consolidated state key", async () => {
     await ship(1, 3);
     const report = await runCourier(store.runtime);
     expect(report).toMatchObject({ receivers: 1, handoffs: 1, delivered: 3, unfinished: false });
     expect(await invites()).toEqual(["order-1:shipment-1", "order-2:shipment-1", "order-3:shipment-1"]);
-    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toBe("3");
+    expect(await reviewsBookmark()).toBe("3");
+    const optionRows = await store.runtime.db.selectFrom("options").select(["name"])
+      .where("name", "like", `plugin:${REVIEWS}:courier:%`).execute();
+    expect(optionRows.map((row) => row.name)).toEqual([`plugin:${REVIEWS}:${INBOX_STATE_KEY}`]);
   });
 
   test("a second run with nothing new hands nothing over", async () => {
@@ -72,7 +82,7 @@ describe("delivering with nobody signed in", () => {
     const report = await runCourier(store.runtime);
     expect(report.delivered).toBe(2);
     expect(await invites()).toHaveLength(4);
-    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toBe("4");
+    expect(await reviewsBookmark()).toBe("4");
   });
 
   test("a backlog moves 50 at a time and stops at the run's limit; the next run carries the rest", async () => {
@@ -99,16 +109,82 @@ describe("delivering with nobody signed in", () => {
       }));
     expect(repeat).toMatchObject({ success: true, data: { courier: 1, saved: 0, moved: false } });
     expect(await invites()).toHaveLength(2);
-    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toBe("2");
+    expect(await reviewsBookmark()).toBe("2");
   });
 
-  test("the receiver can tell when the courier last came", async () => {
+  test("the receiver can tell when the courier last came, and targeted kicks do not fake a scheduled visit", async () => {
     const ctx = { kv: { get: (key) => reviewsKv(key) } };
     expect((await courierStatus(ctx)).state).toBe("missing");
+    await ship(1, 1);
+    const kicked = await courierKick({
+      from: SHOP,
+      topic: "order.shipped",
+      withEmDashRuntime: async (fn) => fn(store.runtime),
+    });
+    expect(kicked).toMatchObject({ handoffs: 1, delivered: 1 });
+    expect(await invites()).toEqual(["order-1:shipment-1"]);
+    expect((await courierStatus(ctx)).state).toBe("missing");
+
     await runCourier(store.runtime);
     const status = await courierStatus(ctx);
     expect(status.state).toBe("visiting");
     expect((await courierStatus(ctx, Date.parse(status.lastVisit) + 6 * 60_000)).state).toBe("late");
+  });
+
+  test("wildcard receiver hears installed senders and surfaces blocked status until delivery heals", async () => {
+    await store.stop();
+    let shouldFail = true;
+    const katana = definePlugin({
+      id: "test-katana",
+      version: "1.0.0",
+      storage: { ledger: { indexes: ["orderId"] } },
+      routes: {
+        "courier/inbox": inboxDoor({
+          wants: [{ from: "*", topic: "order.shipped" }],
+          deliver: async ({ items }, ctx) => {
+            if (shouldFail) throw new Error("Katana 503");
+            let saved = 0;
+            for (const item of items) {
+              if (await ctx.storage.ledger.exists(item.id)) continue;
+              await ctx.storage.ledger.put(item.id, { orderId: item.data.orderId });
+              saved += 1;
+            }
+            return saved;
+          },
+        }),
+      },
+    });
+    store = await startStore([shop, katana]);
+    await ship(1, 2);
+
+    const katanaKv = async (key) => {
+      const row = await store.runtime.db.selectFrom("options").select(["value"])
+        .where("name", "=", `plugin:test-katana:${key}`).executeTakeFirst();
+      return row ? JSON.parse(row.value) : null;
+    };
+    const statusCtx = { kv: { get: katanaKv } };
+
+    const first = await runCourier(store.runtime);
+    expect(first.problems).toEqual([
+      { plugin: "test-katana", code: "DELIVERY_FAILED", route: "courier/inbox", from: SHOP, topic: "order.shipped" },
+    ]);
+    const blockedStatus = await courierStatus(statusCtx);
+    expect(blockedStatus.state).toBe("blocked");
+    expect(blockedStatus.blocked).toHaveLength(1);
+    expect(blockedStatus.blocked[0]).toMatchObject({ from: SHOP, topic: "order.shipped", after: null, failures: 1, error: "Katana 503" });
+
+    // Expire retryAt in KV to simulate the 1-minute backoff window passing, then heal Katana.
+    shouldFail = false;
+    const rawState = await katanaKv(INBOX_STATE_KEY);
+    rawState.blocked[`${SHOP}:order.shipped`].retryAt = new Date(Date.now() - 1000).toISOString();
+    await store.runtime.db.updateTable("options")
+      .set({ value: JSON.stringify(rawState) })
+      .where("name", "=", `plugin:test-katana:${INBOX_STATE_KEY}`)
+      .execute();
+
+    const healed = await runCourier(store.runtime);
+    expect(healed).toMatchObject({ handoffs: 1, delivered: 2, problems: [] });
+    expect(await courierStatus(statusCtx)).toMatchObject({ state: "visiting", blocked: [] });
   });
 });
 
@@ -133,6 +209,6 @@ describe("only the store can use the doors", () => {
       items: [{ id: "forged", at: "2026-11-22T12:00:00.000Z", data: {} }],
     }, admin);
     expect(await invites()).toEqual([]);
-    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toBeNull();
+    expect(await reviewsBookmark()).toBeNull();
   });
 });

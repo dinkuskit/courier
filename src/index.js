@@ -141,7 +141,7 @@ async function knock(runtime, pluginId, route, body) {
 }
 
 /** A receiver's list of wanted topics, keeping only well-formed entries. */
-function readWants(data, limits) {
+function readWants(data, limits, now) {
   if (!Array.isArray(data.wants)) return null;
   const wants = [];
   const seen = new Set();
@@ -154,7 +154,21 @@ function readWants(data, limits) {
     const key = `${want.from}\u0000${want.topic}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    wants.push({ from: want.from, topic: want.topic, after, limit });
+
+    const backedOff = typeof want.retryAt === "string" && Date.parse(want.retryAt) > now;
+    const cursors = new Map();
+    if (want.from === "*" && isRecord(want.cursors)) {
+      for (const [sender, mark] of Object.entries(want.cursors)) {
+        if (isName(sender, limits) && isBookmark(mark, limits)) cursors.set(sender, mark);
+      }
+    }
+    const blocked = new Set();
+    if (want.from === "*" && Array.isArray(want.blocked)) {
+      for (const sender of want.blocked) {
+        if (isName(sender, limits)) blocked.add(sender);
+      }
+    }
+    wants.push({ from: want.from, topic: want.topic, after, limit, backedOff, cursors, blocked });
   }
   return wants;
 }
@@ -238,8 +252,48 @@ function resolveSender(name, outboxSet, registrySlugs, explicitSenders) {
 }
 
 /**
- * One courier run: for every receiver, ask what it wants, ask each sender for
- * news since the receiver's bookmark, and hand it over with the new bookmark.
+ * Fetches one outbox batch, deduplicating identical `(senderId, topic, after)`
+ * reads within the same courier run so multiple listeners share one D1 read.
+ */
+async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic, after, limit) {
+  const topicKey = `${senderId}\u0000${topic}`;
+  if (unknownTopics.has(topicKey)) return { ok: false, code: "UNKNOWN_TOPIC" };
+
+  const streamKey = `${topicKey}\u0000${after === null ? "\u0001null" : after}`;
+  const entries = cache.get(streamKey);
+  if (entries) {
+    for (const entry of entries) {
+      if (!entry.outcome.ok) return entry.outcome;
+      const { batch } = entry.outcome;
+      if (entry.limit === limit || (entry.limit >= limit && batch.items.length <= limit) || (entry.limit < limit && !batch.more)) {
+        return entry.outcome;
+      }
+    }
+  }
+
+  const sent = await knock(runtime, senderId, OUTBOX_ROUTE, {
+    courier: COURIER_VERSION,
+    op: "since",
+    topic,
+    after,
+    limit,
+  });
+  let outcome;
+  if (!sent.ok) {
+    if (sent.code === "UNKNOWN_TOPIC") unknownTopics.add(topicKey);
+    outcome = { ok: false, code: sent.code };
+  } else {
+    const batch = readBatch(sent.data, limits, limit);
+    outcome = batch ? { ok: true, batch } : { ok: false, code: "BAD_BATCH" };
+  }
+  if (entries) entries.push({ limit, outcome });
+  else cache.set(streamKey, [{ limit, outcome }]);
+  return outcome;
+}
+
+/**
+ * One courier run: ask every receiver what it wants, then round-robin one batch
+ * per `(receiver, want)` lane per pass while sharing identical outbox reads.
  * Never throws for a plugin's answer; every problem is in the report.
  */
 export async function runCourier(runtime, options = {}) {
@@ -250,76 +304,140 @@ export async function runCourier(runtime, options = {}) {
   }));
   const { outboxes, inboxes, problems } = findDoors(runtime);
   const report = { receivers: 0, handoffs: 0, delivered: 0, unfinished: false, problems };
+  if (inboxes.length === 0) return report;
+
   const senders = new Set(outboxes);
-  const registrySlugs = await readRegistrySlugs(runtime);
-  let budget = limits.handoffsPerRun;
+  const registrySlugs = outboxes.length > 0 ? await readRegistrySlugs(runtime) : new Map();
+  const filterTopic = typeof options.topic === "string" && options.topic.length > 0 ? options.topic : null;
+  const filterFrom = typeof options.from === "string" && options.from.length > 0 && options.from !== "*" ? options.from : null;
+  const isKick = filterTopic !== null || filterFrom !== null || options.kick === true;
+
+  let targetSenderId = null;
+  if (filterFrom !== null) {
+    const target = resolveSender(filterFrom, senders, registrySlugs, options.senders);
+    if (!target.ok) {
+      problems.push({ plugin: filterFrom, code: target.code, ...(filterTopic ? { topic: filterTopic } : {}) });
+      return report;
+    }
+    targetSenderId = target.id;
+  }
+
+  const now = Date.now();
+  const queue = [];
+  const wantsBody = isKick ? { courier: COURIER_VERSION, op: "wants", kick: true } : { courier: COURIER_VERSION, op: "wants" };
 
   for (const receiver of inboxes) {
-    const asked = await knock(runtime, receiver, INBOX_ROUTE, { courier: COURIER_VERSION, op: "wants" });
+    const asked = await knock(runtime, receiver, INBOX_ROUTE, wantsBody);
     if (!asked.ok) {
       // EmDash answers NOT_FOUND for a sandboxed plugin whose route list it has not read; that plugin takes no part.
       if (asked.code !== "NOT_FOUND") problems.push({ plugin: receiver, code: asked.code, route: INBOX_ROUTE });
       continue;
     }
-    const wants = readWants(asked.data, limits);
+    const wants = readWants(asked.data, limits, now);
     if (!wants) {
       problems.push({ plugin: receiver, code: "BAD_WANTS", route: INBOX_ROUTE });
       continue;
     }
     report.receivers += 1;
 
-    for (const want of wants) {
+    const explicitPairs = new Set();
+    const receiverWants = wants.filter((want) => filterTopic === null || want.topic === filterTopic);
+    for (const want of receiverWants) {
+      if (want.from === "*") continue;
       const resolved = resolveSender(want.from, senders, registrySlugs, options.senders);
       if (!resolved.ok) {
-        problems.push({ plugin: receiver, code: resolved.code, from: want.from, topic: want.topic });
+        if (targetSenderId === null || want.from === filterFrom) {
+          problems.push({ plugin: receiver, code: resolved.code, from: want.from, topic: want.topic });
+        }
         continue;
       }
-      const senderId = resolved.id;
-      let after = want.after;
-      for (;;) {
-        // Only handoffs spend the budget, so receivers with nothing new never hold up the ones after them.
-        if (budget <= 0) {
-          report.unfinished = true;
-          return report;
-        }
-        const sent = await knock(runtime, senderId, OUTBOX_ROUTE, {
-          courier: COURIER_VERSION,
-          op: "since",
+      explicitPairs.add(`${resolved.id}\u0000${want.topic}`);
+      if (targetSenderId !== null && resolved.id !== targetSenderId) continue;
+      if (want.backedOff) continue;
+      queue.push({
+        receiver,
+        senderId: resolved.id,
+        deliverFrom: want.from,
+        topic: want.topic,
+        after: want.after,
+        limit: want.limit,
+        wildcard: false,
+      });
+    }
+    for (const want of receiverWants) {
+      if (want.from !== "*") continue;
+      const candidates = targetSenderId !== null ? [targetSenderId] : outboxes;
+      for (const senderId of candidates) {
+        if (senderId === receiver || want.blocked.has(senderId) || explicitPairs.has(`${senderId}\u0000${want.topic}`)) continue;
+        queue.push({
+          receiver,
+          senderId,
+          deliverFrom: senderId,
           topic: want.topic,
-          after,
+          after: want.cursors.has(senderId) ? want.cursors.get(senderId) : want.after,
           limit: want.limit,
+          wildcard: true,
         });
-        if (!sent.ok) {
-          problems.push({ plugin: senderId, code: sent.code, route: OUTBOX_ROUTE, topic: want.topic });
-          break;
-        }
-        const batch = readBatch(sent.data, limits, want.limit);
-        if (!batch) {
-          problems.push({ plugin: senderId, code: "BAD_BATCH", route: OUTBOX_ROUTE, topic: want.topic });
-          break;
-        }
-        if (batch.items.length === 0 && batch.next === after) break;
-        budget -= 1;
-        const given = await knock(runtime, receiver, INBOX_ROUTE, {
-          courier: COURIER_VERSION,
-          op: "deliver",
-          from: want.from,
-          topic: want.topic,
-          items: batch.items,
-          after,
-          next: batch.next,
-        });
-        if (!given.ok) {
-          problems.push({ plugin: receiver, code: given.code, route: INBOX_ROUTE, from: want.from, topic: want.topic });
-          break;
-        }
-        report.handoffs += 1;
-        report.delivered += batch.items.length;
-        // A sender that says "more" without moving its bookmark would loop; the rest waits for the next run.
-        const moved = batch.next !== after;
-        after = batch.next;
-        if (!batch.more || batch.next === null || !moved) break;
       }
+    }
+  }
+
+  let budget = limits.handoffsPerRun;
+  const outboxCache = new Map();
+  const unknownTopics = new Set();
+
+  for (let index = 0; index < queue.length; index += 1) {
+    // Only handoffs spend the budget, so lanes with nothing new never hold up the ones after them.
+    if (budget <= 0) {
+      report.unfinished = true;
+      break;
+    }
+    const lane = queue[index];
+    const polled = await pollOutbox(
+      runtime,
+      outboxCache,
+      unknownTopics,
+      limits,
+      lane.senderId,
+      lane.topic,
+      lane.after,
+      lane.limit,
+    );
+    if (!polled.ok) {
+      if (!(lane.wildcard && polled.code === "UNKNOWN_TOPIC")) {
+        problems.push({ plugin: lane.senderId, code: polled.code, route: OUTBOX_ROUTE, topic: lane.topic });
+      }
+      continue;
+    }
+    const { batch } = polled;
+    if (batch.items.length === 0 && batch.next === lane.after) continue;
+
+    budget -= 1;
+    const given = await knock(runtime, lane.receiver, INBOX_ROUTE, {
+      courier: COURIER_VERSION,
+      op: "deliver",
+      from: lane.deliverFrom,
+      topic: lane.topic,
+      items: batch.items,
+      after: lane.after,
+      next: batch.next,
+    });
+    if (!given.ok) {
+      problems.push({ plugin: lane.receiver, code: given.code, route: INBOX_ROUTE, from: lane.deliverFrom, topic: lane.topic });
+      continue;
+    }
+    report.handoffs += 1;
+    if (given.data.moved === false) {
+      const saved = Number.isInteger(given.data.saved) && given.data.saved > 0 ? given.data.saved : 0;
+      report.delivered += saved;
+      continue;
+    }
+    report.delivered += batch.items.length;
+    // A sender that says "more" without moving its bookmark would loop; the rest waits for the next run.
+    const moved = batch.next !== lane.after;
+    lane.after = batch.next;
+    if (batch.more && batch.next !== null && moved) {
+      queue.push(lane);
     }
   }
   return report;
