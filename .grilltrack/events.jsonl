@@ -8,3 +8,5 @@
 {"action": "decision_locked", "at": "2026-11-22T19:41:49+00:00", "data": {"decision_id": "courier-install-20261122"}, "event_id": "b3d4fca8-bbaa-4b49-8d68-de9aa4e0a36f"}
 {"action": "decision_proposed", "at": "2026-11-24T04:22:32+00:00", "data": {"decision_id": "courier-registry-sender-slug-20261123"}, "event_id": "3ba55f99-1266-4a57-ae2e-3a8bcff078e1"}
 {"action": "decision_locked", "at": "2026-11-24T04:22:32+00:00", "data": {"decision_id": "courier-registry-sender-slug-20261123"}, "event_id": "a8a84a53-7c6c-41f1-b1f8-722053d90221"}
+{"action": "decision_proposed", "at": "2026-12-02T19:34:46+00:00", "data": {"decision_id": "courier-budget-fairness-kick-20261202"}, "event_id": "04858a35-3c5d-4e2d-b68e-1f15b2ae8d7a"}
+{"action": "decision_locked", "at": "2026-12-02T19:34:47+00:00", "data": {"decision_id": "courier-budget-fairness-kick-20261202"}, "event_id": "c3c27315-353b-45c5-a374-de423aa35717"}

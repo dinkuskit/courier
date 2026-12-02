@@ -3,10 +3,12 @@
  * plugins in ./fixtures.js. "Outside" requests go through EmDash's production
  * plugin-route policy boundary, the same code the site's HTTP route runs.
  */
+import { definePlugin } from "emdash";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { findDoors, runCourier } from "../src/index.js";
-import { courierStatus } from "../src/doors.js";
+import { INBOX_STATE_KEY, courierStatus, inboxDoor, outboxDoor } from "../src/doors.js";
+import { courierKick } from "../src/store.js";
 import { admin, bystander, careless, REVIEWS, reviews, SHOP, shop } from "./fixtures.js";
 import { startStore } from "./harness.js";
 
@@ -31,6 +33,11 @@ async function reviewsKv(key) {
   return row ? JSON.parse(row.value) : null;
 }
 
+async function reviewsBookmark(from = SHOP, topic = "order.shipped") {
+  const state = await reviewsKv(INBOX_STATE_KEY);
+  return state?.after?.[`${encodeURIComponent(from)}:${encodeURIComponent(topic)}`] ?? null;
+}
+
 beforeEach(async () => {
   store = await startStore([shop, reviews, bystander, careless]);
 });
@@ -49,12 +56,15 @@ describe("finding the doors", () => {
 });
 
 describe("delivering with nobody signed in", () => {
-  test("hands shipped orders to the receiver and moves its bookmark", async () => {
+  test("hands shipped orders to the receiver and moves its bookmark in one consolidated state key", async () => {
     await ship(1, 3);
     const report = await runCourier(store.runtime);
     expect(report).toMatchObject({ receivers: 1, handoffs: 1, delivered: 3, unfinished: false });
     expect(await invites()).toEqual(["order-1:shipment-1", "order-2:shipment-1", "order-3:shipment-1"]);
-    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toBe("3");
+    expect(await reviewsBookmark()).toBe("3");
+    const optionRows = await store.runtime.db.selectFrom("options").select(["name"])
+      .where("name", "like", `plugin:${REVIEWS}:courier:%`).execute();
+    expect(optionRows.map((row) => row.name)).toEqual([`plugin:${REVIEWS}:${INBOX_STATE_KEY}`]);
   });
 
   test("a second run with nothing new hands nothing over", async () => {
@@ -72,7 +82,7 @@ describe("delivering with nobody signed in", () => {
     const report = await runCourier(store.runtime);
     expect(report.delivered).toBe(2);
     expect(await invites()).toHaveLength(4);
-    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toBe("4");
+    expect(await reviewsBookmark()).toBe("4");
   });
 
   test("a backlog moves 50 at a time and stops at the run's limit; the next run carries the rest", async () => {
@@ -99,16 +109,264 @@ describe("delivering with nobody signed in", () => {
       }));
     expect(repeat).toMatchObject({ success: true, data: { courier: 1, saved: 0, moved: false } });
     expect(await invites()).toHaveLength(2);
-    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toBe("2");
+    expect(await reviewsBookmark()).toBe("2");
   });
 
-  test("the receiver can tell when the courier last came", async () => {
+  test("the receiver can tell when the courier last came, and targeted kicks do not fake a scheduled visit", async () => {
     const ctx = { kv: { get: (key) => reviewsKv(key) } };
     expect((await courierStatus(ctx)).state).toBe("missing");
+    await ship(1, 1);
+    const kicked = await courierKick({
+      from: SHOP,
+      topic: "order.shipped",
+      withEmDashRuntime: async (fn) => fn(store.runtime),
+    });
+    expect(kicked).toMatchObject({ handoffs: 1, delivered: 1 });
+    expect(await invites()).toEqual(["order-1:shipment-1"]);
+    expect((await courierStatus(ctx)).state).toBe("missing");
+
     await runCourier(store.runtime);
     const status = await courierStatus(ctx);
     expect(status.state).toBe("visiting");
     expect((await courierStatus(ctx, Date.parse(status.lastVisit) + 6 * 60_000)).state).toBe("late");
+  });
+
+  test("wildcard receiver hears installed senders and surfaces blocked status until delivery heals", async () => {
+    await store.stop();
+    let shouldFail = true;
+    const katana = definePlugin({
+      id: "test-katana",
+      version: "1.0.0",
+      storage: { ledger: { indexes: ["orderId"] } },
+      routes: {
+        "courier/inbox": inboxDoor({
+          wants: [{ from: "*", topic: "order.shipped" }],
+          deliver: async ({ items }, ctx) => {
+            if (shouldFail) throw new Error("Katana 503");
+            let saved = 0;
+            for (const item of items) {
+              if (await ctx.storage.ledger.exists(item.id)) continue;
+              await ctx.storage.ledger.put(item.id, { orderId: item.data.orderId });
+              saved += 1;
+            }
+            return saved;
+          },
+        }),
+      },
+    });
+    store = await startStore([shop, katana]);
+    await ship(1, 2);
+
+    const katanaKv = async (key) => {
+      const row = await store.runtime.db.selectFrom("options").select(["value"])
+        .where("name", "=", `plugin:test-katana:${key}`).executeTakeFirst();
+      return row ? JSON.parse(row.value) : null;
+    };
+    const statusCtx = { kv: { get: katanaKv } };
+
+    const first = await runCourier(store.runtime);
+    expect(first.problems).toEqual([
+      { plugin: "test-katana", code: "DELIVERY_FAILED", route: "courier/inbox", from: SHOP, topic: "order.shipped" },
+    ]);
+    const blockedStatus = await courierStatus(statusCtx);
+    expect(blockedStatus.state).toBe("blocked");
+    expect(blockedStatus.blocked).toHaveLength(1);
+    expect(blockedStatus.blocked[0]).toMatchObject({ from: SHOP, topic: "order.shipped", after: null, failures: 1, error: "Katana 503" });
+
+    // Expire retryAt in KV to simulate the 1-minute backoff window passing, then heal Katana.
+    shouldFail = false;
+    const rawState = await katanaKv(INBOX_STATE_KEY);
+    rawState.blocked[`${SHOP}:order.shipped`].retryAt = new Date(Date.now() - 1000).toISOString();
+    await store.runtime.db.updateTable("options")
+      .set({ value: JSON.stringify(rawState) })
+      .where("name", "=", `plugin:test-katana:${INBOX_STATE_KEY}`)
+      .execute();
+
+    const healed = await runCourier(store.runtime);
+    expect(healed).toMatchObject({ handoffs: 1, delivered: 2, problems: [] });
+    expect(await courierStatus(statusCtx)).toMatchObject({ state: "visiting", blocked: [] });
+  });
+
+  test("v0.1.0 multi-lane upgrade: targeted kick before first scheduled run preserves every legacy lane bookmark and existing receiver data", async () => {
+    await store.stop();
+    const multiShop = definePlugin({
+      id: SHOP,
+      version: "1.0.0",
+      storage: {
+        paidOrders: { indexes: ["seq"] },
+        shipments: { indexes: ["seq"] },
+      },
+      routes: {
+        seed: {
+          handler: async (ctx) => {
+            const { paidTo, shippedTo } = ctx.input;
+            for (let seq = 1; seq <= paidTo; seq += 1) {
+              await ctx.storage.paidOrders.put(`paid-${seq}`, {
+                seq,
+                orderId: `order-${seq}`,
+                paidAt: new Date(Date.UTC(2026, 10, 22, 11, 0, seq % 60)).toISOString(),
+              });
+            }
+            for (let seq = 1; seq <= shippedTo; seq += 1) {
+              await ctx.storage.shipments.put(`ship-${seq}`, {
+                seq,
+                orderId: `order-${seq}`,
+                shippedAt: new Date(Date.UTC(2026, 10, 22, 12, 0, seq % 60)).toISOString(),
+              });
+            }
+            return { ok: true };
+          },
+        },
+        "courier/outbox": outboxDoor({
+          "order.paid": async ({ after, limit }, ctx) => {
+            const from = after === null ? 0 : Number(after);
+            const page = await ctx.storage.paidOrders.query({ where: { seq: { gt: from } }, orderBy: { seq: "asc" }, limit });
+            const items = page.items.map(({ id, data }) => ({ id, at: data.paidAt, data: { orderId: data.orderId } }));
+            const last = page.items.at(-1);
+            return { items, next: last ? String(last.data.seq) : after, more: page.hasMore };
+          },
+          "order.shipped": async ({ after, limit }, ctx) => {
+            const from = after === null ? 0 : Number(after);
+            const page = await ctx.storage.shipments.query({ where: { seq: { gt: from } }, orderBy: { seq: "asc" }, limit });
+            const items = page.items.map(({ id, data }) => ({ id, at: data.shippedAt, data: { orderId: data.orderId } }));
+            const last = page.items.at(-1);
+            return { items, next: last ? String(last.data.seq) : after, more: page.hasMore };
+          },
+        }),
+      },
+    });
+
+    const receivedCalls = [];
+    const katana = definePlugin({
+      id: "test-katana",
+      version: "1.0.0",
+      storage: { processed: { indexes: ["topic"] } },
+      routes: {
+        seedReceiver: {
+          handler: async (ctx) => {
+            // Existing v0.1.0 persisted receiver data + legacy options keys before upgrade.
+            await ctx.storage.processed.put("paid-42", { topic: "order.paid", orderId: "order-42" });
+            await ctx.storage.processed.put("ship-80", { topic: "order.shipped", orderId: "order-80" });
+            await ctx.kv.set("courier:last-visit", "2026-12-02T11:58:00.000Z");
+            await ctx.kv.set(`courier:after:${SHOP}:order.paid`, "42");
+            await ctx.kv.set(`courier:after:${SHOP}:order.shipped`, "80");
+            return { ok: true };
+          },
+        },
+        "courier/inbox": inboxDoor({
+          wants: [
+            { from: SHOP, topic: "order.paid" },
+            { from: SHOP, topic: "order.shipped" },
+          ],
+          deliver: async ({ topic, items }, ctx) => {
+            receivedCalls.push({ topic, ids: items.map((it) => it.id) });
+            let saved = 0;
+            for (const item of items) {
+              if (await ctx.storage.processed.exists(item.id)) continue;
+              await ctx.storage.processed.put(item.id, { topic, orderId: item.data.orderId });
+              saved += 1;
+            }
+            return saved;
+          },
+        }),
+      },
+    });
+
+    store = await startStore([multiShop, katana]);
+    await store.runtime.handlePluginApiRoute(SHOP, "POST", "seed",
+      new Request("http://store.test/", { method: "POST", body: JSON.stringify({ paidTo: 43, shippedTo: 81 }), headers: { "Content-Type": "application/json" } }));
+    await store.runtime.handlePluginApiRoute("test-katana", "POST", "seedReceiver",
+      new Request("http://store.test/", { method: "POST", body: "{}", headers: { "Content-Type": "application/json" } }));
+
+    // 1. Targeted kick on order.paid fires BEFORE the first post-upgrade scheduled tick.
+    const kicked = await courierKick({
+      from: SHOP,
+      topic: "order.paid",
+      withEmDashRuntime: async (fn) => fn(store.runtime),
+    });
+    expect(kicked).toMatchObject({ handoffs: 1, delivered: 1, problems: [] });
+    expect(receivedCalls).toEqual([{ topic: "order.paid", ids: ["paid-43"] }]);
+
+    // 2. Subsequent scheduled cron run must resume order.shipped from legacy "80" (only delivering ship-81, never replaying ship-1..ship-80).
+    const cronReport = await runCourier(store.runtime);
+    expect(cronReport).toMatchObject({ handoffs: 1, delivered: 1, problems: [] });
+    expect(receivedCalls).toEqual([
+      { topic: "order.paid", ids: ["paid-43"] },
+      { topic: "order.shipped", ids: ["ship-81"] },
+    ]);
+
+    const katanaStateRow = await store.runtime.db.selectFrom("options").select(["value"])
+      .where("name", "=", `plugin:test-katana:${INBOX_STATE_KEY}`).executeTakeFirst();
+    const katanaState = JSON.parse(katanaStateRow.value);
+    expect(katanaState.after).toEqual({
+      [`${SHOP}:order.paid`]: "43",
+      [`${SHOP}:order.shipped`]: "81",
+    });
+    const processedRows = await store.runtime.db.selectFrom("_plugin_storage").select(["id"])
+      .where("plugin_id", "=", "test-katana").where("collection", "=", "processed").execute();
+    expect(processedRows.map((r) => r.id).sort()).toEqual(["paid-42", "paid-43", "ship-80", "ship-81"]);
+  });
+
+  test("real runtime fairness: a wildcard receiver with multiple active senders yields after one batch so a later receiver gets its turn", async () => {
+    await store.stop();
+    const makeSender = (id, itemId) => definePlugin({
+      id,
+      version: "1.0.0",
+      routes: {
+        "courier/outbox": outboxDoor({
+          "order.shipped": async ({ after }) => (after === null
+            ? { items: [{ id: itemId, at: "2026-11-22T12:00:01.000Z", data: { orderId: itemId } }], next: "1", more: false }
+            : { items: [], next: after, more: false }),
+        }),
+      },
+    });
+    const deliveryOrder = [];
+    const alphaWildcard = definePlugin({
+      id: "a-wildcard",
+      version: "1.0.0",
+      routes: {
+        "courier/inbox": inboxDoor({
+          wants: [{ from: "*", topic: "order.shipped" }],
+          deliver: async ({ from, items }) => {
+            deliveryOrder.push(`a-wildcard<-${from}`);
+            return items.length;
+          },
+        }),
+      },
+    });
+    const zedExplicit = definePlugin({
+      id: "z-explicit",
+      version: "1.0.0",
+      routes: {
+        "courier/inbox": inboxDoor({
+          wants: [{ from: "sender-1", topic: "order.shipped" }],
+          deliver: async ({ from, items }) => {
+            deliveryOrder.push(`z-explicit<-${from}`);
+            return items.length;
+          },
+        }),
+      },
+    });
+    store = await startStore([
+      makeSender("sender-1", "ord-1"),
+      makeSender("sender-2", "ord-2"),
+      makeSender("sender-3", "ord-3"),
+      alphaWildcard,
+      zedExplicit,
+    ]);
+
+    const first = await runCourier(store.runtime, { limits: { handoffsPerRun: 2 } });
+    expect(first).toMatchObject({ receivers: 2, handoffs: 2, delivered: 2, unfinished: true, problems: [] });
+    expect(deliveryOrder).toEqual(["a-wildcard<-sender-1", "z-explicit<-sender-1"]);
+
+    const rest = await runCourier(store.runtime, { limits: { handoffsPerRun: 2 } });
+    expect(rest).toMatchObject({ receivers: 2, handoffs: 2, delivered: 2, unfinished: false, problems: [] });
+    expect(deliveryOrder).toEqual([
+      "a-wildcard<-sender-1",
+      "z-explicit<-sender-1",
+      "a-wildcard<-sender-2",
+      "a-wildcard<-sender-3",
+    ]);
   });
 });
 
@@ -133,6 +391,6 @@ describe("only the store can use the doors", () => {
       items: [{ id: "forged", at: "2026-11-22T12:00:00.000Z", data: {} }],
     }, admin);
     expect(await invites()).toEqual([]);
-    expect(await reviewsKv(`courier:after:${SHOP}:order.shipped`)).toBeNull();
+    expect(await reviewsBookmark()).toBeNull();
   });
 });
