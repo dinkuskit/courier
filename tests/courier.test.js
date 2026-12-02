@@ -364,6 +364,43 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
     expect(store.stats).toEqual({ reads: 1, writes: 0 });
   });
 
+  test("preserves every declared legacy lane when a first kick or failing delivery commits courier:state before any cron run", async () => {
+    for (const shouldThrow of [false, true]) {
+      const store = countedKv({
+        "courier:last-visit": "2026-12-02T11:59:00.000Z",
+        "courier:after:shop:order.paid": "42",
+        "courier:after:shop:order.shipped": "80",
+      });
+      const door = inboxDoor({
+        wants: [
+          { from: "shop", topic: "order.paid" },
+          { from: "shop", topic: "order.shipped" },
+        ],
+        deliver: async ({ items }) => {
+          if (shouldThrow) throw new Error("Katana 503");
+          return items.length;
+        },
+      });
+      if (shouldThrow) {
+        await expect(
+          door.handler({ input: { courier: 1, op: "deliver", from: "shop", topic: "order.paid", items: [item("p43")], after: "42", next: "43" } }, { kv: store }),
+        ).rejects.toMatchObject({ code: "DELIVERY_FAILED" });
+        expect(store.raw(INBOX_STATE_KEY).after).toEqual({
+          "shop:order.paid": "42",
+          "shop:order.shipped": "80",
+        });
+      } else {
+        await door.handler({ input: { courier: 1, op: "deliver", from: "shop", topic: "order.paid", items: [item("p43")], after: "42", next: "43" } }, { kv: store });
+        expect(store.raw(INBOX_STATE_KEY).after).toEqual({
+          "shop:order.paid": "43",
+          "shop:order.shipped": "80",
+        });
+      }
+      const wantsRes = await door.handler({ input: { courier: 1, op: "wants" } }, { kv: store });
+      expect(wantsRes.wants.find((w) => w.topic === "order.shipped")?.after).toBe("80");
+    }
+  });
+
   test("deduplicates identical (sender, topic, after) outbox reads across multiple subscribers in one tick", async () => {
     let outboxReads = 0;
     const runtime = fakeRuntime({

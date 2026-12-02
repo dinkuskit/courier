@@ -194,7 +194,11 @@ export function inboxDoor({ wants, deliver }) {
       const list = normalizeWants(typeof wants === "function" ? await wants(ctx) : wants);
       const loaded = await loadState(ctx, list, false);
       const { state } = loaded;
-      if (input.kick !== true && (loaded.migrated || !state.lastVisit || now - Date.parse(state.lastVisit) >= VISIT_REFRESH_MS)) {
+      if (input.kick === true) {
+        if (loaded.migrated && (state.lastVisit !== null || Object.keys(state.after).length > 0)) {
+          await ctx.kv.compareAndSet(INBOX_STATE_KEY, loaded.revision, state);
+        }
+      } else if (loaded.migrated || !state.lastVisit || now - Date.parse(state.lastVisit) >= VISIT_REFRESH_MS) {
         const updated = { ...state, lastVisit: new Date(now).toISOString() };
         if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, loaded.revision, updated)).applied) {
           state.lastVisit = updated.lastVisit;
@@ -262,8 +266,10 @@ export function inboxDoor({ wants, deliver }) {
       }
 
       const key = laneKey(from, topic);
-      const migrationPair = [{ from, topic }];
-      const loaded = await loadState(ctx, migrationPair, true);
+      const migrationWants = declared.some((w) => w.from === from && w.topic === topic)
+        ? declared
+        : [...declared, { from, topic, limit: DEFAULT_ITEMS }];
+      const loaded = await loadState(ctx, migrationWants, true);
       const current = Object.hasOwn(loaded.state.after, key) ? loaded.state.after[key] : null;
       // Check bookmark freshness before running `deliver` side effects.
       if (current !== after) return { courier: COURIER_VERSION, saved: 0, moved: false };
@@ -274,7 +280,7 @@ export function inboxDoor({ wants, deliver }) {
       } catch (error) {
         const now = Date.now();
         const reason = (error instanceof Error ? error.message : String(error ?? "Delivery failed")).slice(0, 200);
-        await commitLaneState(ctx, loaded, migrationPair, key, after, (state) => {
+        await commitLaneState(ctx, loaded, migrationWants, key, after, (state) => {
           const prev = Object.hasOwn(state.blocked, key) ? state.blocked[key] : null;
           const failures = prev && prev.after === after ? prev.failures + 1 : 1;
           const delay = BACKOFF_MS[Math.min(failures - 1, BACKOFF_MS.length - 1)];
@@ -294,7 +300,7 @@ export function inboxDoor({ wants, deliver }) {
       const hadBlocked = Object.hasOwn(loaded.state.blocked, key);
       let moved = false;
       if (shouldMove || hadBlocked || loaded.migrated) {
-        const applied = await commitLaneState(ctx, loaded, migrationPair, key, after, (state) => {
+        const applied = await commitLaneState(ctx, loaded, migrationWants, key, after, (state) => {
           const nextAfter = { ...state.after };
           if (shouldMove) nextAfter[key] = next;
           const nextBlocked = { ...state.blocked };
