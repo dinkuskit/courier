@@ -231,21 +231,76 @@ describe("sender rebind and saved bookmarks", () => {
 });
 
 describe("cursor acknowledgement and stalled pages", () => {
-  test("a negative cursor acknowledgement does not continue from the uncommitted next", async () => {
+  test("a negative cursor acknowledgement with saved work counts saved items and charges a handoff while stopping paging", async () => {
     const afters = [];
+    const secondDelivered = [];
     const runtime = fakeRuntime({
-      "reviews courier/inbox": (body) => (body.op === "wants"
+      "a-reviews courier/inbox": (body) => (body.op === "wants"
         ? { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: null }] } }
         : { success: true, data: { courier: 1, saved: body.items.length, moved: false } }),
+      "b-later courier/inbox": (body) => {
+        if (body.op === "deliver") secondDelivered.push(body.items.map((entry) => entry.id));
+        return body.op === "wants"
+          ? { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.paid", after: null }] } }
+          : { success: true, data: { courier: 1, saved: body.items.length, moved: true } };
+      },
       "shop courier/outbox": (body) => {
+        if (body.topic === "order.paid") {
+          return { success: true, data: { courier: 1, items: [item("paid-1")], next: "1", more: false } };
+        }
         afters.push(body.after);
         const n = afters.length;
         return { success: true, data: { courier: 1, items: [item(`p${n}`)], next: String(n), more: true } };
       },
     });
-    const report = await runCourier(runtime, { limits: { handoffsPerRun: 5 } });
+    const report = await runCourier(runtime, { limits: { handoffsPerRun: 1 } });
     expect(afters).toEqual([null]);
-    expect(report).toMatchObject({ handoffs: 0, unfinished: true });
+    expect(secondDelivered).toEqual([]);
+    expect(report).toMatchObject({ handoffs: 1, delivered: 1, unfinished: true });
+  });
+
+  test("a negative cursor acknowledgement with saved: 0 stops paging without spending a handoff", async () => {
+    const afters = [];
+    const secondDelivered = [];
+    const runtime = fakeRuntime({
+      "a-reviews courier/inbox": (body) => (body.op === "wants"
+        ? { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: null }] } }
+        : { success: true, data: { courier: 1, saved: 0, moved: false } }),
+      "b-later courier/inbox": (body) => {
+        if (body.op === "deliver") secondDelivered.push(body.items.map((entry) => entry.id));
+        return body.op === "wants"
+          ? { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.paid", after: null }] } }
+          : { success: true, data: { courier: 1, saved: body.items.length, moved: true } };
+      },
+      "shop courier/outbox": (body) => {
+        if (body.topic === "order.paid") {
+          return { success: true, data: { courier: 1, items: [item("paid-1")], next: "1", more: false } };
+        }
+        afters.push(body.after);
+        const n = afters.length;
+        return { success: true, data: { courier: 1, items: [item(`p${n}`)], next: String(n), more: true } };
+      },
+    });
+    const report = await runCourier(runtime, { limits: { handoffsPerRun: 1 } });
+    expect(afters).toEqual([null]);
+    expect(secondDelivered).toEqual([["paid-1"]]);
+    expect(report).toMatchObject({ handoffs: 1, delivered: 1, unfinished: true });
+
+    // Standalone check: a single lane returning { saved: 0, moved: false } reports 0 handoffs and 0 delivered.
+    const soloAfters = [];
+    const solo = fakeRuntime({
+      "reviews courier/inbox": (body) => (body.op === "wants"
+        ? { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: null }] } }
+        : { success: true, data: { courier: 1, saved: 0, moved: false } }),
+      "shop courier/outbox": (body) => {
+        soloAfters.push(body.after);
+        const n = soloAfters.length;
+        return { success: true, data: { courier: 1, items: [item(`p${n}`)], next: String(n), more: true } };
+      },
+    });
+    const soloReport = await runCourier(solo, { limits: { handoffsPerRun: 5 } });
+    expect(soloAfters).toEqual([null]);
+    expect(soloReport).toMatchObject({ handoffs: 0, delivered: 0, unfinished: true });
   });
 
   test("the courier carries the bookmark revision from wants through each accepted page", async () => {

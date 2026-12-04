@@ -564,10 +564,19 @@ export async function runCourier(runtime, options = {}) {
         problems.push({ plugin: slot.receiver, code: given.code, route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
       } else {
         const rejected = given.data?.moved === false;
-        if (batch.items.length > 0 && !rejected) {
-          budget -= 1;
-          report.handoffs += 1;
-          report.delivered += batch.items.length;
+        const saved = Number.isInteger(given.data?.saved) && given.data.saved > 0
+          ? Math.min(given.data.saved, batch.items.length)
+          : 0;
+        if (batch.items.length > 0) {
+          if (!rejected) {
+            budget -= 1;
+            report.handoffs += 1;
+            report.delivered += batch.items.length;
+          } else if (saved > 0) {
+            budget -= 1;
+            report.handoffs += 1;
+            report.delivered += saved;
+          }
         }
         if (stalled) {
           report.unfinished = true;
