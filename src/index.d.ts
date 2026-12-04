@@ -60,6 +60,12 @@ export interface CourierOptions {
   limits?: Partial<CourierLimits>;
   /** Optional explicit mapping from a requested sender name (`want.from`) to an installed outbox plugin id. */
   senders?: Readonly<Record<string, string>>;
+  /** Optional sender filter for targeted kicks. */
+  from?: string;
+  /** Optional topic filter for targeted kicks. */
+  topic?: string;
+  /** Marks a targeted best-effort kick so inboxes do not treat it as a scheduled timer visit. */
+  kick?: boolean;
 }
 
 export declare function installedPluginIds(runtime: CourierRuntime): string[];

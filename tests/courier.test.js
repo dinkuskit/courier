@@ -7,8 +7,8 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { installedPluginIds, runCourier } from "../src/index.js";
-import { inboxDoor, outboxDoor } from "../src/doors.js";
-import { courierScheduled, courierTick } from "../src/store.js";
+import { INBOX_STATE_KEY, courierStatus, inboxDoor, outboxDoor } from "../src/doors.js";
+import { courierKick, courierScheduled, courierTick } from "../src/store.js";
 
 /** A runtime with the given route handlers, keyed "plugin route". */
 function fakeRuntime(routes, { sandboxed = [], registryStates = null } = {}) {
@@ -47,8 +47,57 @@ function fakeRuntime(routes, { sandboxed = [], registryStates = null } = {}) {
   return runtime;
 }
 
+function countedKv(initial = {}) {
+  const values = new Map(
+    Object.entries(initial).map(([k, value], idx) => [k, { value, revision: `r${idx + 1}` }]),
+  );
+  let reads = 0;
+  let writes = 0;
+  let rev = values.size;
+  return {
+    get stats() { return { reads, writes }; },
+    resetStats() { reads = 0; writes = 0; },
+    raw(key) { return values.get(key)?.value ?? null; },
+    get: async (key) => {
+      reads += 1;
+      return values.get(key)?.value ?? null;
+    },
+    set: async (key, value) => {
+      writes += 1;
+      rev += 1;
+      values.set(key, { value, revision: `r${rev}` });
+    },
+    getVersioned: async (key) => {
+      reads += 1;
+      return values.get(key) ?? null;
+    },
+    compareAndSet: async (key, revision, value) => {
+      writes += 1;
+      if ((values.get(key)?.revision ?? null) !== revision) return { applied: false };
+      rev += 1;
+      values.set(key, { value, revision: `r${rev}` });
+      return { applied: true };
+    },
+  };
+}
+
+function wrapDoor(door, kvStore) {
+  return async (body) => {
+    try {
+      return { success: true, data: await door.handler({ input: body }, { kv: kvStore }) };
+    } catch (error) {
+      return { success: false, error: { code: error.code ?? "DOOR_FAILED", message: error.message } };
+    }
+  };
+}
+
 const wantsShop = { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: null }] } };
 const item = (id) => ({ id, at: "2026-11-22T12:00:00.000Z", data: { orderId: id } });
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 describe("finding plugins", () => {
   test("reads trusted plugins and sandboxed plugins' id:version keys", () => {
@@ -86,7 +135,6 @@ describe("what the courier refuses to carry", () => {
   });
 
   test("reads the door's code from a sandboxed plugin's refusal, which EmDash passes on only as ROUTE_ERROR", async () => {
-    // The exact message EmDash 1.5's sandbox returns: the error's name, then the door's code.
     for (const code of ["UNKNOWN_TOPIC", "COURIER_ONLY"]) {
       const runtime = fakeRuntime({
         "reviews courier/inbox": () => wantsShop,
@@ -266,38 +314,378 @@ describe("what the courier refuses to carry", () => {
   });
 });
 
-describe("door helpers in a sandboxed plugin", () => {
-  const kv = () => {
-    const values = new Map();
-    return {
-      get: async (key) => values.get(key)?.value ?? null,
-      set: async (key, value) => values.set(key, { value, revision: String(Math.random()) }),
-      getVersioned: async (key) => values.get(key) ?? null,
-      compareAndSet: async (key, revision, value) => {
-        if ((values.get(key)?.revision ?? null) !== revision) return { applied: false };
-        values.set(key, { value, revision: String(Math.random()) });
-        return { applied: true };
-      },
-    };
-  };
+describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants guard", () => {
+  test("packs bookmarks and throttles idle lastVisit writes so idle runs cost 1 KV read and 0 writes per inbox", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-02T12:00:00.000Z"));
+    const store = countedKv();
+    const door = inboxDoor({
+      wants: [
+        { from: "shop", topic: "order.paid" },
+        { from: "shop", topic: "order.shipped" },
+        { from: "cms", topic: "product.published" },
+      ],
+      deliver: async ({ items }) => items.length,
+    });
 
+    // Initial visit seeds courier:state once (no per-topic kv.get loop).
+    await door.handler({ input: { courier: 1, op: "wants" } }, { kv: store });
+    expect(store.stats).toEqual({ reads: 2, writes: 1 });
+
+    // Minutes 1, 2, 3: 1 KV read, 0 KV writes, status remains "visiting".
+    for (const minute of [1, 2, 3]) {
+      vi.setSystemTime(new Date(Date.UTC(2026, 11, 2, 12, minute, 0)));
+      store.resetStats();
+      await door.handler({ input: { courier: 1, op: "wants" } }, { kv: store });
+      expect(store.stats).toEqual({ reads: 1, writes: 0 });
+      expect((await courierStatus({ kv: store })).state).toBe("visiting");
+    }
+
+    // Minute 4: refreshes lastVisit once inside the 5-minute late window.
+    vi.setSystemTime(new Date("2026-12-02T12:04:00.000Z"));
+    store.resetStats();
+    await door.handler({ input: { courier: 1, op: "wants" } }, { kv: store });
+    expect(store.stats).toEqual({ reads: 1, writes: 1 });
+    expect(store.raw(INBOX_STATE_KEY).lastVisit).toBe("2026-12-02T12:04:00.000Z");
+  });
+
+  test("migrates legacy 0.1.0 courier:last-visit and courier:after:* keys once into courier:state", async () => {
+    const store = countedKv({
+      "courier:last-visit": "2026-12-02T11:59:00.000Z",
+      "courier:after:shop:order.shipped": "42",
+    });
+    const door = inboxDoor({
+      wants: [{ from: "shop", topic: "order.shipped" }],
+      deliver: async ({ items }) => items.length,
+    });
+    const first = await door.handler({ input: { courier: 1, op: "wants" } }, { kv: store });
+    expect(first.wants).toEqual([{ from: "shop", topic: "order.shipped", after: "42", sender: null, revision: "r2", limit: 50 }]);
+    expect(store.raw(INBOX_STATE_KEY).after).toEqual({ "shop:order.shipped": "42" });
+
+    store.resetStats();
+    const second = await door.handler({ input: { courier: 1, op: "wants" } }, { kv: store });
+    expect(second.wants[0].after).toBe("42");
+    expect(store.stats).toEqual({ reads: 1, writes: 0 });
+  });
+
+  test("preserves every declared legacy lane when a first kick or failing delivery commits courier:state before any cron run", async () => {
+    for (const shouldThrow of [false, true]) {
+      const store = countedKv({
+        "courier:last-visit": "2026-12-02T11:59:00.000Z",
+        "courier:after:shop:order.paid": "42",
+        "courier:after:shop:order.shipped": "80",
+      });
+      const door = inboxDoor({
+        wants: [
+          { from: "shop", topic: "order.paid" },
+          { from: "shop", topic: "order.shipped" },
+        ],
+        deliver: async ({ items }) => {
+          if (shouldThrow) throw new Error("Katana 503");
+          return items.length;
+        },
+      });
+      if (shouldThrow) {
+        await expect(
+          door.handler({ input: { courier: 1, op: "deliver", from: "shop", topic: "order.paid", items: [item("p43")], after: "42", next: "43" } }, { kv: store }),
+        ).rejects.toMatchObject({ code: "DELIVERY_FAILED" });
+        expect(store.raw(INBOX_STATE_KEY).after).toEqual({
+          "shop:order.paid": "42",
+          "shop:order.shipped": "80",
+        });
+      } else {
+        await door.handler({ input: { courier: 1, op: "deliver", from: "shop", topic: "order.paid", items: [item("p43")], after: "42", next: "43" } }, { kv: store });
+        expect(store.raw(INBOX_STATE_KEY).after).toEqual({
+          "shop:order.paid": "43",
+          "shop:order.shipped": "80",
+        });
+      }
+      const wantsRes = await door.handler({ input: { courier: 1, op: "wants" } }, { kv: store });
+      expect(wantsRes.wants.find((w) => w.topic === "order.shipped")?.after).toBe("80");
+    }
+  });
+
+  test("deduplicates identical (sender, topic, after) outbox reads across multiple subscribers in one tick", async () => {
+    let outboxReads = 0;
+    const runtime = fakeRuntime({
+      "a-katana courier/inbox": wrapDoor(inboxDoor({ wants: [{ from: "shop", topic: "order.paid" }], deliver: async ({ items }) => items.length }), countedKv()),
+      "b-webhooks courier/inbox": wrapDoor(inboxDoor({ wants: [{ from: "shop", topic: "order.paid" }], deliver: async ({ items }) => items.length }), countedKv()),
+      "c-accounting courier/inbox": wrapDoor(inboxDoor({ wants: [{ from: "shop", topic: "order.paid" }], deliver: async ({ items }) => items.length }), countedKv()),
+      "shop courier/outbox": (body) => {
+        outboxReads += 1;
+        const page = body.after === null
+          ? { items: [item("o1")], next: "1", more: true }
+          : { items: [item("o2")], next: "2", more: false };
+        return { success: true, data: { courier: 1, ...page } };
+      },
+    });
+    const report = await runCourier(runtime);
+    expect(report).toMatchObject({ receivers: 3, handoffs: 6, delivered: 6, unfinished: false, problems: [] });
+    // Two pages shared across three subscribers = 2 outbox reads instead of 6.
+    expect(outboxReads).toBe(2);
+  });
+
+  test("round-robins one batch per lane per pass so a backlogged receiver cannot starve later plugins or their lastVisit", async () => {
+    const aStore = countedKv();
+    const zStore = countedKv();
+    const deliveredOrder = [];
+    const runtime = fakeRuntime({
+      "a-analytics courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "shop", topic: "events" }],
+        deliver: async ({ items }) => { deliveredOrder.push("a-analytics"); return items.length; },
+      }), aStore),
+      "z-katana courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "shop", topic: "order.paid" }],
+        deliver: async ({ items }) => { deliveredOrder.push("z-katana"); return items.length; },
+      }), zStore),
+      "shop courier/outbox": (body) => {
+        if (body.topic === "events") {
+          const n = Number(body.after ?? 0) + 1;
+          return { success: true, data: { courier: 1, items: [item(`e${n}`)], next: String(n), more: true } };
+        }
+        return { success: true, data: { courier: 1, items: [item("ord-1")], next: "1", more: false } };
+      },
+    });
+
+    const report = await runCourier(runtime, { limits: { handoffsPerRun: 4 } });
+    expect(report).toMatchObject({ receivers: 2, handoffs: 4, delivered: 4, unfinished: true, problems: [] });
+    expect(deliveredOrder).toEqual(["a-analytics", "z-katana", "a-analytics", "a-analytics"]);
+    expect((await courierStatus({ kv: zStore })).state).toBe("visiting");
+  });
+
+  test("gives later receivers a turn before a wildcard want exhausts the handoff budget across 20 active senders", async () => {
+    const deliveredTo = [];
+    const senderRoutes = Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => {
+        const id = `s-${String(i + 1).padStart(2, "0")}`;
+        return [`${id} courier/outbox`, () => ({ success: true, data: { courier: 1, items: [item(`${id}-1`)], next: "1", more: false } })];
+      }),
+    );
+    const runtime = fakeRuntime({
+      ...senderRoutes,
+      "a-analytics courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "*", topic: "order.paid" }],
+        deliver: async ({ from, items }) => { deliveredTo.push(`a-analytics<-${from}`); return items.length; },
+      }), countedKv()),
+      "z-accounting courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "s-01", topic: "order.paid" }],
+        deliver: async ({ from, items }) => { deliveredTo.push(`z-accounting<-${from}`); return items.length; },
+      }), countedKv()),
+    });
+
+    const report = await runCourier(runtime);
+    expect(report).toMatchObject({ receivers: 2, handoffs: 20, delivered: 20, unfinished: true, problems: [] });
+    // Pass 1 gives a-analytics 1 batch (s-01), then immediately gives z-accounting its batch (s-01) before a-analytics drains s-02..s-19.
+    expect(deliveredTo.slice(0, 3)).toEqual(["a-analytics<-s-01", "z-accounting<-s-01", "a-analytics<-s-02"]);
+    expect(deliveredTo.includes("z-accounting<-s-01")).toBe(true);
+  });
+
+  test("stops paging a lane when deliver answers moved: false instead of burning the handoff budget", async () => {
+    let outboxReads = 0;
+    const runtime = fakeRuntime({
+      "a-stale courier/inbox": (body) => (body.op === "wants"
+        ? wantsShop
+        : { success: true, data: { courier: 1, saved: 0, moved: false } }),
+      "b-healthy courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "shop", topic: "order.paid" }],
+        deliver: async ({ items }) => items.length,
+      }), countedKv()),
+      "shop courier/outbox": (body) => {
+        if (body.topic === "order.shipped") {
+          outboxReads += 1;
+          return { success: true, data: { courier: 1, items: [item(`s${outboxReads}`)], next: String(outboxReads), more: true } };
+        }
+        return { success: true, data: { courier: 1, items: [item("p1")], next: "1", more: false } };
+      },
+    });
+    const report = await runCourier(runtime);
+    expect(outboxReads).toBe(1);
+    expect(report).toMatchObject({ receivers: 2, handoffs: 1, delivered: 1, unfinished: true });
+  });
+
+  test("backs off a failing (sender, topic) lane along 1m -> 2m -> 5m -> 15m -> 60m without skipping orders or blocking other lanes", async () => {
+    vi.useFakeTimers();
+    let nowMs = Date.parse("2026-12-02T12:00:00.000Z");
+    vi.setSystemTime(nowMs);
+
+    const katanaStore = countedKv();
+    const reviewsStore = countedKv();
+    let katanaDown = true;
+    const katanaReceived = [];
+    const reviewsReceived = [];
+    let paidOutboxReads = 0;
+
+    const runtime = fakeRuntime({
+      "katana courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "shop", topic: "order.paid" }],
+        deliver: async ({ items }) => {
+          if (katanaDown) throw new Error("Katana 503");
+          for (const it of items) katanaReceived.push(it.id);
+          return items.length;
+        },
+      }), katanaStore),
+      "reviews courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "shop", topic: "order.shipped" }],
+        deliver: async ({ items }) => {
+          for (const it of items) reviewsReceived.push(it.id);
+          return items.length;
+        },
+      }), reviewsStore),
+      "shop courier/outbox": (body) => {
+        if (body.topic === "order.paid") {
+          paidOutboxReads += 1;
+          return { success: true, data: { courier: 1, items: [item("ord-1001"), item("ord-1002")], next: "2", more: false } };
+        }
+        const seq = Number(body.after ?? 0) + 1;
+        return { success: true, data: { courier: 1, items: [item(`ship-${seq}`)], next: String(seq), more: false } };
+      },
+    });
+
+    const expectedMinutes = [1, 2, 5, 15, 60, 60];
+    for (let i = 0; i < expectedMinutes.length; i += 1) {
+      const report = await runCourier(runtime);
+      expect(report.problems).toEqual([
+        { plugin: "katana", code: "DELIVERY_FAILED", route: "courier/inbox", from: "shop", topic: "order.paid" },
+      ]);
+      const status = await courierStatus({ kv: katanaStore }, nowMs);
+      expect(status.state).toBe("blocked");
+      expect(status.blocked[0]).toMatchObject({
+        from: "shop",
+        topic: "order.paid",
+        after: null,
+        failures: i + 1,
+        retryAt: new Date(nowMs + expectedMinutes[i] * 60_000).toISOString(),
+        error: "Katana 503",
+      });
+
+      // Halfway through the backoff window: Katana lane is skipped (0 paid outbox reads), while Reviews still delivers!
+      const readsBeforeWait = paidOutboxReads;
+      const halfWait = (expectedMinutes[i] * 60_000) / 2;
+      vi.setSystemTime(nowMs + halfWait);
+      const midReport = await runCourier(runtime);
+      expect(midReport.problems).toEqual([]);
+      expect(paidOutboxReads).toBe(readsBeforeWait);
+
+      // Advance to exact retryAt for the next attempt.
+      nowMs += expectedMinutes[i] * 60_000;
+      vi.setSystemTime(nowMs);
+    }
+
+    // Reviews kept receiving shipments unhindered across every tick.
+    expect(reviewsReceived.length).toBeGreaterThanOrEqual(12);
+
+    // Katana recovers: next retry resumes at bookmark null, delivers ord-1001 & ord-1002 in order, and clears "blocked".
+    katanaDown = false;
+    const recovered = await runCourier(runtime);
+    expect(recovered.problems).toEqual([]);
+    expect(katanaReceived).toEqual(["ord-1001", "ord-1002"]);
+    expect(katanaStore.raw(INBOX_STATE_KEY).after["shop:order.paid"]).toEqual({ mark: "2", sender: "shop" });
+    expect(await courierStatus({ kv: katanaStore }, nowMs)).toMatchObject({ state: "visiting", blocked: [] });
+  });
+
+  test("wants-membership guard refuses undeclared (from, topic) or wildcard deliver before running deliver() or reading KV", async () => {
+    const store = countedKv();
+    const deliver = vi.fn(async ({ items }) => items.length);
+    const door = inboxDoor({ wants: [{ from: "shop", topic: "order.paid" }], deliver });
+
+    await expect(door.handler({ input: { courier: 1, op: "deliver", from: "other", topic: "order.paid", items: [item("1")], after: null, next: "1" } }, { kv: store }))
+      .rejects.toMatchObject({ code: "UNWANTED_TOPIC", status: 400 });
+    await expect(door.handler({ input: { courier: 1, op: "deliver", from: "shop", topic: "order.refunded", items: [item("1")], after: null, next: "1" } }, { kv: store }))
+      .rejects.toMatchObject({ code: "UNWANTED_TOPIC", status: 400 });
+    await expect(door.handler({ input: { courier: 1, op: "deliver", from: "*", topic: "order.paid", items: [item("1")], after: null, next: "1" } }, { kv: store }))
+      .rejects.toMatchObject({ code: "BAD_COURIER_REQUEST", status: 400 });
+
+    expect(deliver).not.toHaveBeenCalled();
+    expect(store.stats).toEqual({ reads: 0, writes: 0 });
+  });
+
+  test("wildcard from: '*' subscribes across multiple senders with independent cursors and zero SENDER_MISSING / UNKNOWN_TOPIC noise", async () => {
+    const katanaStore = countedKv();
+    const received = [];
+    const katanaDoor = inboxDoor({
+      wants: [{ from: "*", topic: "order.paid" }],
+      deliver: async ({ from, items }) => {
+        for (const it of items) received.push(`${from}:${it.id}`);
+        return items.length;
+      },
+    });
+
+    // Standalone install with no sender (and an unrelated shipping outbox): zero problems.
+    const standalone = fakeRuntime({
+      "katana courier/inbox": wrapDoor(katanaDoor, katanaStore),
+      "shipping courier/outbox": wrapDoor(outboxDoor({ "shipment.created": async () => ({ items: [], next: null, more: false }) }), countedKv()),
+    });
+    expect(await runCourier(standalone)).toMatchObject({ receivers: 1, handoffs: 0, delivered: 0, problems: [] });
+
+    // Two independent order sources installed side by side keep separate cursors.
+    const multi = fakeRuntime({
+      "katana courier/inbox": wrapDoor(katanaDoor, katanaStore),
+      "shipping courier/outbox": wrapDoor(outboxDoor({ "shipment.created": async () => ({ items: [], next: null, more: false }) }), countedKv()),
+      "shop-web courier/outbox": wrapDoor(outboxDoor({
+        "order.paid": async ({ after }) => (after === null ? { items: [item("w1")], next: "web-1", more: false } : { items: [], next: after, more: false }),
+      }), countedKv()),
+      "shop-pos courier/outbox": wrapDoor(outboxDoor({
+        "order.paid": async ({ after }) => (after === null ? { items: [item("p1"), item("p2")], next: "pos-9", more: false } : { items: [], next: after, more: false }),
+      }), countedKv()),
+    });
+    expect(await runCourier(multi)).toMatchObject({ receivers: 1, handoffs: 2, delivered: 3, problems: [] });
+    expect(received).toEqual(["shop-pos:p1", "shop-pos:p2", "shop-web:w1"]);
+    expect(katanaStore.raw(INBOX_STATE_KEY).after).toEqual({
+      "shop-pos:order.paid": { mark: "pos-9", sender: "shop-pos" },
+      "shop-web:order.paid": { mark: "web-1", sender: "shop-web" },
+    });
+
+    // Next tick sends saved per-sender cursors and delivers nothing twice.
+    expect(await runCourier(multi)).toMatchObject({ receivers: 1, handoffs: 0, delivered: 0, problems: [] });
+  });
+
+  test("wildcard expansion skips a sender already claimed by an explicit want and tolerates malformed KV keys", async () => {
+    const store = countedKv({
+      [INBOX_STATE_KEY]: {
+        lastVisit: "2026-12-02T12:00:00.000Z",
+        after: { "%ZZ:order.paid": "bad", "extra:colon:order.paid": "bad" },
+        blocked: {},
+      },
+    });
+    const received = [];
+    const door = inboxDoor({
+      wants: [{ from: "shop", topic: "order.paid" }, { from: "*", topic: "order.paid" }],
+      deliver: async ({ from, items }) => {
+        for (const it of items) received.push(`${from}:${it.id}`);
+        return items.length;
+      },
+    });
+    const runtime = fakeRuntime({
+      "katana courier/inbox": wrapDoor(door, store),
+      "r_shop123 courier/outbox": () => ({ success: true, data: { courier: 1, items: [item("o1")], next: "1", more: false } }),
+    }, {
+      sandboxed: ["r_shop123"],
+      registryStates: [{ plugin_id: "r_shop123", source: "registry", status: "active", registry_slug: "shop" }],
+    });
+    const report = await runCourier(runtime);
+    expect(report).toMatchObject({ receivers: 1, handoffs: 1, delivered: 1, problems: [] });
+    expect(received).toEqual(["shop:o1"]);
+  });
+});
+
+describe("door helpers in a sandboxed plugin", () => {
   test("refuses a call that carries a person, before reading anything", async () => {
     const read = vi.fn();
     const door = outboxDoor({ "order.shipped": read });
-    await expect(door.handler({ input: { courier: 1, op: "since", topic: "order.shipped" }, user: { id: "u", role: 50 } }, { kv: kv() }))
+    await expect(door.handler({ input: { courier: 1, op: "since", topic: "order.shipped" }, user: { id: "u", role: 50 } }, { kv: countedKv() }))
       .rejects.toMatchObject({ code: "COURIER_ONLY", status: 403, message: expect.stringMatching(/^COURIER_ONLY: /) });
     expect(read).not.toHaveBeenCalled();
   });
 
   test("answers the courier with the plugin's batch", async () => {
     const door = outboxDoor({ "order.shipped": async ({ after, limit }) => ({ items: [item("x")], next: `${after}+${limit}`, more: false }) });
-    const answer = await door.handler({ input: { courier: 1, op: "since", topic: "order.shipped", after: "5", limit: 80 } }, { kv: kv() });
+    const answer = await door.handler({ input: { courier: 1, op: "since", topic: "order.shipped", after: "5", limit: 80 } }, { kv: countedKv() });
     expect(answer).toEqual({ courier: 1, items: [item("x")], next: "5+80", more: false });
   });
 
   test("a sender reads 50 unless asked for more, and never more than 100", async () => {
     const door = outboxDoor({ "order.shipped": async ({ limit }) => ({ items: [], next: String(limit), more: false }) });
-    const ask = async (extra) => (await door.handler({ input: { courier: 1, op: "since", topic: "order.shipped", ...extra } }, { kv: kv() })).next;
+    const ask = async (extra) => (await door.handler({ input: { courier: 1, op: "since", topic: "order.shipped", ...extra } }, { kv: countedKv() })).next;
     expect(await ask({})).toBe("50");
     expect(await ask({ limit: 500 })).toBe("100");
     expect(await ask({ limit: 0 })).toBe("1");
@@ -306,19 +694,19 @@ describe("door helpers in a sandboxed plugin", () => {
   test("a reader's answer is never cut short: too many items, or no list, is refused and moves nothing", async () => {
     for (const answer of [{ items: Array.from({ length: 51 }, (_, n) => item(`i${n}`)), next: "51" }, { items: "none", next: "9" }]) {
       const door = outboxDoor({ "order.shipped": async () => answer });
-      await expect(door.handler({ input: { courier: 1, op: "since", topic: "order.shipped", after: "0", limit: 50 } }, { kv: kv() }))
+      await expect(door.handler({ input: { courier: 1, op: "since", topic: "order.shipped", after: "0", limit: 50 } }, { kv: countedKv() }))
         .rejects.toMatchObject({ code: "BAD_BATCH", status: 500, message: expect.stringMatching(/^BAD_BATCH: /) });
     }
   });
 
   test("an unknown topic is refused", async () => {
     const door = outboxDoor({});
-    await expect(door.handler({ input: { courier: 1, op: "since", topic: "toString" } }, { kv: kv() }))
+    await expect(door.handler({ input: { courier: 1, op: "since", topic: "toString" } }, { kv: countedKv() }))
       .rejects.toMatchObject({ code: "UNKNOWN_TOPIC" });
   });
 
-  test("the inbox keeps the bookmark and moves it only forward", async () => {
-    const store = kv();
+  test("the inbox checks current === after before calling deliver() and moves the bookmark only forward", async () => {
+    const store = countedKv();
     const deliver = vi.fn(async ({ items }) => items.length);
     const door = inboxDoor({ wants: [{ from: "shop", topic: "order.shipped" }], deliver });
     const call = (input) => door.handler({ input: { courier: 1, ...input } }, { kv: store });
@@ -328,18 +716,52 @@ describe("door helpers in a sandboxed plugin", () => {
     });
     expect(await call({ op: "deliver", from: "shop", topic: "order.shipped", items: [item("a")], after: null, next: "1" }))
       .toMatchObject({ courier: 1, saved: 1, moved: true });
-    // An older run, asked from the empty bookmark, arrives late: its items are offered again, the bookmark stays.
+    // An older run, asked from the empty bookmark, arrives late: pre-deliver CAS skips deliver() completely.
     expect(await call({ op: "deliver", from: "shop", topic: "order.shipped", items: [item("a")], after: null, next: "1" }))
-      .toEqual({ courier: 1, saved: 1, moved: false });
+      .toEqual({ courier: 1, saved: 0, moved: false });
+    expect(deliver).toHaveBeenCalledTimes(1);
     expect((await call({ op: "wants" })).wants[0].after).toBe("1");
+  });
+
+  test("merges concurrent deliveries on different topics sharing courier:state without losing either cursor", async () => {
+    const store = countedKv();
+    let releaseFirst;
+    const firstEntered = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    let unblockFirst;
+    const waitFirst = new Promise((resolve) => { unblockFirst = resolve; });
+
+    const door = inboxDoor({
+      wants: [{ from: "shop", topic: "order.paid" }, { from: "cms", topic: "product.published" }],
+      deliver: async ({ topic, items }) => {
+        if (topic === "order.paid") {
+          releaseFirst();
+          await waitFirst;
+        }
+        return items.length;
+      },
+    });
+    const call = (input) => door.handler({ input: { courier: 1, ...input } }, { kv: store });
+    await call({ op: "wants" });
+
+    const pPaid = call({ op: "deliver", from: "shop", topic: "order.paid", items: [item("o1")], after: null, next: "10" });
+    await firstEntered;
+    // While order.paid is mid-deliver, product.published completes and bumps courier:state's revision.
+    const rCms = await call({ op: "deliver", from: "cms", topic: "product.published", items: [item("p1")], after: null, next: "5" });
+    unblockFirst();
+    const rPaid = await pPaid;
+
+    expect(rCms).toMatchObject({ courier: 1, saved: 1, moved: true });
+    expect(rPaid).toMatchObject({ courier: 1, saved: 1, moved: true });
+    expect(store.raw(INBOX_STATE_KEY).after).toEqual({
+      "cms:product.published": "5",
+      "shop:order.paid": "10",
+    });
   });
 });
 
 describe("running in a store", () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
   test("a run already going is shared, not doubled", async () => {
     let started = 0;
     let finish;
@@ -354,6 +776,41 @@ describe("running in a store", () => {
     finish();
     expect(await one).toMatchObject({ receivers: 0, handoffs: 0 });
     expect(started).toBe(1);
+  });
+
+  test("courierKick filters to the kicked topic/sender, defaults to 2 handoffs, and never hijacks courierTick", async () => {
+    const katanaStore = countedKv();
+    const reviewsStore = countedKv();
+    const runtime = fakeRuntime({
+      "katana courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "*", topic: "order.paid" }],
+        deliver: async ({ items }) => items.length,
+      }), katanaStore),
+      "reviews courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "shop", topic: "order.shipped" }],
+        deliver: async ({ items }) => items.length,
+      }), reviewsStore),
+      "r_shop123 courier/outbox": (body) => {
+        if (body.topic === "order.paid") {
+          const n = Number(body.after ?? 0) + 1;
+          return { success: true, data: { courier: 1, items: [item(`o${n}`)], next: String(n), more: true } };
+        }
+        return { success: true, data: { courier: 1, items: [item("s1")], next: "1", more: false } };
+      },
+    }, {
+      sandboxed: ["r_shop123"],
+      registryStates: [{ plugin_id: "r_shop123", source: "registry", status: "active", registry_slug: "shop" }],
+    });
+
+    const withEmDashRuntime = async (fn) => fn(runtime);
+    const kicked = await courierKick({ from: "shop", topic: "order.paid", withEmDashRuntime });
+    expect(kicked).toMatchObject({ receivers: 2, handoffs: 2, delivered: 2, unfinished: true, problems: [] });
+    // order.shipped was never polled during the order.paid kick, and lastVisit stays unset.
+    expect(runtime.calls.filter((c) => c.route === "courier/outbox").every((c) => c.body.topic === "order.paid")).toBe(true);
+    expect((await courierStatus({ kv: katanaStore })).state).toBe("missing");
+
+    // Empty topic returns null without throwing.
+    expect(await courierKick({ topic: "" })).toBeNull();
   });
 
   test("a failed run is logged and never rejects", async () => {

@@ -2,7 +2,7 @@
  * A Registry plugin that receives the sender's topic, for the sandbox proof.
  * It saves each item under its id, so the test can see what landed.
  */
-import { inboxDoor } from "../../src/doors.js";
+import { INBOX_STATE_KEY, inboxDoor } from "../../src/doors.js";
 
 export default {
   hooks: {},
@@ -22,7 +22,8 @@ export default {
     peek: {
       public: false, permission: "plugins:manage", methods: ["POST"],
       handler: async (_route, ctx) => {
-        const stored = await ctx.kv.get("courier:after:proof-sender:order.shipped");
+        const state = await ctx.kv.get(INBOX_STATE_KEY);
+        const stored = state?.after?.["proof-sender:order.shipped"];
         const bookmark = typeof stored === "string" ? stored : stored?.mark ?? null;
         return {
           got: (await ctx.kv.list("got:")).map((entry) => entry.key).sort(),

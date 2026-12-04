@@ -3,6 +3,7 @@ import type { CourierItem } from "./index.js";
 export declare const COURIER_VERSION: 1;
 export declare const OUTBOX_ROUTE: "courier/outbox";
 export declare const INBOX_ROUTE: "courier/inbox";
+export declare const INBOX_STATE_KEY: "courier:state";
 
 /** What a door needs from the plugin's context. */
 export interface CourierDoorContext {
@@ -32,6 +33,7 @@ export interface CourierBatch {
 export type CourierTopicReader<Ctx> = (asked: { after: string | null; limit: number }, ctx: Ctx) => Promise<CourierBatch>;
 
 export interface CourierWant {
+  /** Exact sender plugin id / Registry slug, or `"*"` to receive `topic` from any installed outbox. */
   from: string;
   topic: string;
   /** Items per handoff, 1 to 100. Default 50. */
@@ -44,6 +46,21 @@ export interface CourierDelivery {
   items: CourierItem[];
 }
 
+export interface CourierBlockedLane {
+  from: string;
+  topic: string;
+  after: string | null;
+  failures: number;
+  retryAt: string;
+  error: string;
+}
+
+export interface CourierStatus {
+  state: "visiting" | "late" | "missing" | "blocked";
+  lastVisit: string | null;
+  blocked: CourierBlockedLane[];
+}
+
 /** The `courier/outbox` route: one reader per topic this plugin sends. */
 export declare function outboxDoor<Ctx = CourierDoorContext>(topics: Record<string, CourierTopicReader<Ctx>>): CourierDoor<Ctx>;
 
@@ -53,8 +70,8 @@ export declare function inboxDoor<Ctx extends CourierDoorContext = CourierDoorCo
   deliver(delivery: CourierDelivery, ctx: Ctx): Promise<number>;
 }): CourierDoor<Ctx>;
 
-/** Whether the courier is visiting, for the plugin's admin page. */
+/** Whether the courier is visiting or a lane is backed off, for the plugin's admin page. */
 export declare function courierStatus(
   ctx: Pick<CourierDoorContext, "kv">,
   now?: number,
-): Promise<{ state: "visiting" | "late" | "missing"; lastVisit: string | null }>;
+): Promise<CourierStatus>;

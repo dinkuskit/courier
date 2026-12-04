@@ -5,7 +5,7 @@
 import { describe, expect, test } from "vitest";
 
 import { runCourier } from "../src/index.js";
-import { inboxDoor } from "../src/doors.js";
+import { INBOX_STATE_KEY, inboxDoor } from "../src/doors.js";
 
 const item = (id) => ({ id, at: "2026-11-22T12:00:00.000Z", data: { orderId: id } });
 
@@ -62,7 +62,17 @@ function mount(door, ctx) {
   };
 }
 
-const bookmarkKey = "courier:after:shop:order.shipped";
+const laneKey = "shop:order.shipped";
+const legacyVisitKey = "courier:last-visit";
+const legacyBookmarkKey = "courier:after:shop:order.shipped";
+
+function storedBookmark(kv) {
+  return kv.values.get(INBOX_STATE_KEY)?.value?.after?.[laneKey] ?? null;
+}
+
+function storedRevision(kv) {
+  return kv.values.get(INBOX_STATE_KEY)?.value?.revisions?.[laneKey] ?? null;
+}
 
 function markOf(value) {
   if (typeof value === "string") return value;
@@ -91,18 +101,19 @@ describe("sender rebind and saved bookmarks", () => {
 
     const first = await runCourier(runtime, { senders: { shop: "outbox-a" } });
     expect(first).toMatchObject({ delivered: 1, problems: [] });
-    expect(markOf(kv.values.get(bookmarkKey)?.value)).toBe("1");
+    expect(markOf(storedBookmark(kv))).toBe("1");
 
     const second = await runCourier(runtime, { senders: { shop: "outbox-b" } });
     expect(seen).toEqual([null]);
     expect(second.delivered).toBe(2);
     expect(second.problems).toEqual([]);
-    expect(kv.values.get(bookmarkKey)?.value).toMatchObject({ mark: "2", sender: "outbox-b" });
+    expect(storedBookmark(kv)).toMatchObject({ mark: "2", sender: "outbox-b" });
   });
 
   test("a plain string bookmark still resumes for the same sender and then advances", async () => {
     const kv = memoryKv();
-    kv.values.set(bookmarkKey, { value: "4", revision: "legacy" });
+    kv.values.set(legacyVisitKey, { value: "2026-12-02T11:58:00.000Z", revision: "legacy-visit" });
+    kv.values.set(legacyBookmarkKey, { value: "4", revision: "legacy" });
     const seen = [];
     const door = inboxDoor({
       wants: [{ from: "shop", topic: "order.shipped" }],
@@ -120,12 +131,13 @@ describe("sender rebind and saved bookmarks", () => {
     const report = await runCourier(runtime, { senders: { shop: "outbox-a" } });
     expect(seen).toEqual(["4"]);
     expect(report).toMatchObject({ delivered: 1, problems: [] });
-    expect(kv.values.get(bookmarkKey)?.value).toEqual({ mark: "5", sender: "outbox-a" });
+    expect(storedBookmark(kv)).toEqual({ mark: "5", sender: "outbox-a" });
   });
 
   test("a resumed plain string bookmark is not reused after the name is pinned to another outbox", async () => {
     const kv = memoryKv();
-    kv.values.set(bookmarkKey, { value: "4", revision: "legacy" });
+    kv.values.set(legacyVisitKey, { value: "2026-12-02T11:58:00.000Z", revision: "legacy-visit" });
+    kv.values.set(legacyBookmarkKey, { value: "4", revision: "legacy" });
     const door = inboxDoor({
       wants: [{ from: "shop", topic: "order.shipped" }],
       deliver: async ({ items }) => items.length,
@@ -148,23 +160,24 @@ describe("sender rebind and saved bookmarks", () => {
 
     const adopted = await runCourier(runtime, { senders: { shop: "outbox-a" } });
     expect(adopted).toMatchObject({ delivered: 0, problems: [] });
-    expect(kv.values.get(bookmarkKey)?.value).toEqual({ mark: "4", sender: "outbox-a" });
+    expect(storedBookmark(kv)).toEqual({ mark: "4", sender: "outbox-a" });
 
     const rebound = await runCourier(runtime, { senders: { shop: "outbox-b" } });
     expect(seenB).toEqual([null]);
     expect(rebound.delivered).toBe(1);
-    expect(kv.values.get(bookmarkKey)?.value).toEqual({ mark: "1", sender: "outbox-b" });
+    expect(storedBookmark(kv)).toEqual({ mark: "1", sender: "outbox-b" });
   });
 
   test("a v0.1.0 plain string bookmark with no sender or revision is adopted, then delivery continues without loss or duplicates", async () => {
     const kv = memoryKv();
-    kv.values.set(bookmarkKey, { value: "2" });
+    kv.values.set(legacyVisitKey, { value: "2026-12-02T11:58:00.000Z" });
+    kv.values.set(legacyBookmarkKey, { value: "2" });
     const saved = [];
     const writes = [];
     const compareAndSet = kv.compareAndSet;
     kv.compareAndSet = async (key, expected, value) => {
       const result = await compareAndSet(key, expected, value);
-      writes.push({ expected, value, applied: result.applied, revision: result.revision });
+      writes.push({ key, expected, value, applied: result.applied, revision: result.revision });
       return result;
     };
     const door = inboxDoor({
@@ -191,24 +204,29 @@ describe("sender rebind and saved bookmarks", () => {
     expect(adopted).toMatchObject({ delivered: 1, unfinished: false, problems: [] });
     expect(asked).toEqual(["2"]);
     expect(saved).toEqual(["order-3"]);
-    expect(writes[0]).toMatchObject({ expected: null, value: { mark: "2", sender: "shop" }, applied: true });
-    expect(writes[1]).toMatchObject({ value: { mark: "3", sender: "shop" }, applied: true });
-    expect(writes[1].expected).toBe(writes[0].revision);
-    expect(kv.values.get(bookmarkKey)?.value).toEqual({ mark: "3", sender: "shop" });
+    // Write 0: wants migrates legacy row into courier:state; Write 1: adoption binds sender; Write 2: delivery advances cursor.
+    expect(writes).toHaveLength(3);
+    expect(writes[0]).toMatchObject({ key: INBOX_STATE_KEY, expected: null, applied: true });
+    expect(writes[0].value.after[laneKey]).toBe("2");
+    expect(writes[1]).toMatchObject({ key: INBOX_STATE_KEY, expected: writes[0].revision, applied: true });
+    expect(writes[1].value.after[laneKey]).toEqual({ mark: "2", sender: "shop" });
+    expect(writes[2]).toMatchObject({ key: INBOX_STATE_KEY, expected: writes[1].revision, applied: true });
+    expect(writes[2].value.after[laneKey]).toEqual({ mark: "3", sender: "shop" });
+    expect(storedBookmark(kv)).toEqual({ mark: "3", sender: "shop" });
 
     more = true;
     const continued = await runCourier(runtime);
     expect(continued).toMatchObject({ delivered: 1, unfinished: false, problems: [] });
     expect(saved).toEqual(["order-3", "order-4"]);
-    expect(kv.values.get(bookmarkKey)?.value).toEqual({ mark: "4", sender: "shop" });
+    expect(storedBookmark(kv)).toEqual({ mark: "4", sender: "shop" });
 
     const quiet = await runCourier(runtime);
     expect(quiet).toMatchObject({ delivered: 0, unfinished: false, problems: [] });
     expect(saved).toEqual(["order-3", "order-4"]);
     expect(asked).toEqual(["2", "3", "4"]);
-    expect(writes).toHaveLength(3);
-    expect(writes[2]).toMatchObject({ value: { mark: "4", sender: "shop" }, applied: true });
-    expect(writes[2].expected).toBe(writes[1].revision);
+    expect(writes).toHaveLength(4);
+    expect(writes[3].value.after[laneKey]).toEqual({ mark: "4", sender: "shop" });
+    expect(writes[3].expected).toBe(writes[2].revision);
   });
 });
 
@@ -256,7 +274,10 @@ describe("cursor acknowledgement and stalled pages", () => {
 
   test("a bookmark that changes and changes back is not overwritten with the stale revision", async () => {
     const kv = memoryKv();
-    kv.values.set(bookmarkKey, { value: "1", revision: "r1" });
+    kv.values.set(INBOX_STATE_KEY, {
+      value: { lastVisit: "2026-12-02T12:00:00.000Z", after: { [laneKey]: "1" }, revisions: { [laneKey]: "r1" }, blocked: {} },
+      revision: "r1",
+    });
     const door = inboxDoor({
       wants: [{ from: "shop", topic: "order.shipped" }],
       deliver: async ({ items }) => items.length,
@@ -264,8 +285,14 @@ describe("cursor acknowledgement and stalled pages", () => {
     const call = (input) => door.handler({ input: { courier: 1, ...input } }, { kv });
     const wants = await call({ op: "wants" });
     expect(wants.wants[0]).toMatchObject({ after: "1", revision: "r1" });
-    kv.values.set(bookmarkKey, { value: "2", revision: "r2" });
-    kv.values.set(bookmarkKey, { value: "1", revision: "r3" });
+    kv.values.set(INBOX_STATE_KEY, {
+      value: { lastVisit: "2026-12-02T12:00:00.000Z", after: { [laneKey]: "2" }, revisions: { [laneKey]: "r2" }, blocked: {} },
+      revision: "r2",
+    });
+    kv.values.set(INBOX_STATE_KEY, {
+      value: { lastVisit: "2026-12-02T12:00:00.000Z", after: { [laneKey]: "1" }, revisions: { [laneKey]: "r3" }, blocked: {} },
+      revision: "r3",
+    });
     const delivered = await call({
       op: "deliver",
       from: "shop",
@@ -277,18 +304,27 @@ describe("cursor acknowledgement and stalled pages", () => {
       sender: "shop",
     });
     expect(delivered.moved).toBe(false);
-    expect(kv.values.get(bookmarkKey)?.value).toBe("1");
-    expect(kv.values.get(bookmarkKey)?.revision).toBe("r3");
+    expect(storedBookmark(kv)).toBe("1");
+    expect(storedRevision(kv)).toBe("r3");
   });
 
   test("a revision-less delivery does not overwrite a bookmark that changes and changes back while deliver awaits", async () => {
     const kv = memoryKv();
-    kv.values.set(bookmarkKey, { value: "A", revision: "r1" });
+    kv.values.set(INBOX_STATE_KEY, {
+      value: { lastVisit: "2026-12-02T12:00:00.000Z", after: { [laneKey]: "A" }, revisions: { [laneKey]: "r1" }, blocked: {} },
+      revision: "r1",
+    });
     const door = inboxDoor({
       wants: [{ from: "shop", topic: "order.shipped" }],
       deliver: async () => {
-        kv.values.set(bookmarkKey, { value: "B", revision: "r2" });
-        kv.values.set(bookmarkKey, { value: "A", revision: "r3" });
+        kv.values.set(INBOX_STATE_KEY, {
+          value: { lastVisit: "2026-12-02T12:00:00.000Z", after: { [laneKey]: "B" }, revisions: { [laneKey]: "r2" }, blocked: {} },
+          revision: "r2",
+        });
+        kv.values.set(INBOX_STATE_KEY, {
+          value: { lastVisit: "2026-12-02T12:00:00.000Z", after: { [laneKey]: "A" }, revisions: { [laneKey]: "r3" }, blocked: {} },
+          revision: "r3",
+        });
         await Promise.resolve();
         return 1;
       },
@@ -306,8 +342,8 @@ describe("cursor acknowledgement and stalled pages", () => {
       },
     }, { kv });
     expect(delivered.moved).toBe(false);
-    expect(kv.values.get(bookmarkKey)?.value).toBe("A");
-    expect(kv.values.get(bookmarkKey)?.revision).toBe("r3");
+    expect(storedBookmark(kv)).toBe("A");
+    expect(storedRevision(kv)).toBe("r3");
   });
 
   test("more news with no new cursor is unfinished instead of a normal completion", async () => {

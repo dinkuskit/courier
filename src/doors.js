@@ -14,20 +14,28 @@
 export const COURIER_VERSION = 1;
 export const OUTBOX_ROUTE = "courier/outbox";
 export const INBOX_ROUTE = "courier/inbox";
+export const INBOX_STATE_KEY = "courier:state";
 
 /** Items in one handoff: 50 unless the receiver asks for another number, and never more than 100. */
 const DEFAULT_ITEMS = 50;
 const MAX_ITEMS = 100;
+const MAX_WANTS = 20;
+const MAX_REVISION_LENGTH = 128;
 const LAST_VISIT_KEY = "courier:last-visit";
 const BOOKMARK_PREFIX = "courier:after:";
 /** A run is due every minute; five quiet minutes means the courier is late. */
 const LATE_AFTER_MS = 5 * 60_000;
+/** Idle runs refresh `lastVisit` every 4 minutes (inside the 5-minute late window) to spare D1 writes. */
+const VISIT_REFRESH_MS = 4 * 60_000;
+/** Option B per-lane retry backoff: 1m -> 2m -> 5m -> 15m -> 60m. */
+const BACKOFF_MS = [60_000, 2 * 60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+const CAS_ATTEMPTS = 3;
 
 /**
  * A refusal whose message starts with its code. EmDash's sandbox passes only
  * the message across, as ROUTE_ERROR, so the courier reads the code from there.
  *
- * EmDash (1.4 and 1.5) knows a PluginRouteError by its shape: an Error named
+ * EmDash (1.4+) knows a PluginRouteError by its shape: an Error named
  * "PluginRouteError" with a string code and a number status. Building one by
  * shape keeps `emdash` out of a Registry bundle, which would otherwise carry
  * about 12 KB of EmDash's own code along with the class.
@@ -55,9 +63,7 @@ function onlyTheCourier(route) {
   return input;
 }
 
-function bookmarkKey(from, topic) {
-  return `${BOOKMARK_PREFIX}${encodeURIComponent(from)}:${encodeURIComponent(topic)}`;
-}
+const laneKey = (from, topic) => `${encodeURIComponent(from)}:${encodeURIComponent(topic)}`;
 
 /** A stored cursor. Older rows are a plain string; newer rows also name the outbox they belong to. */
 function readStoredBookmark(value) {
@@ -71,12 +77,129 @@ function readStoredBookmark(value) {
 function carriedRevision(input) {
   if (!Object.hasOwn(input, "revision")) return undefined;
   if (input.revision === null) return null;
-  if (typeof input.revision === "string" && input.revision.length > 0) return input.revision;
+  if (typeof input.revision === "string" && input.revision.length > 0 && input.revision.length <= MAX_REVISION_LENGTH) {
+    return input.revision;
+  }
   return undefined;
 }
 
 function claimedSender(input) {
   return typeof input.sender === "string" && input.sender.length > 0 ? input.sender : null;
+}
+
+function laneRevision(state, key) {
+  return Object.hasOwn(state.revisions, key) ? state.revisions[key] : null;
+}
+
+function nextLaneRevision(prev) {
+  if (typeof prev !== "string" || prev.length === 0) return "1";
+  if (/^\d+$/.test(prev)) return String(Number(prev) + 1);
+  const match = /^(.*):(\d+)$/.exec(prev);
+  if (match) return `${match[1]}:${Number(match[2]) + 1}`;
+  return prev.length < MAX_REVISION_LENGTH - 8 ? `${prev}:1` : "1";
+}
+
+function normalizeWants(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const want of list) {
+    if (!isRecord(want) || typeof want.from !== "string" || !want.from || typeof want.topic !== "string" || !want.topic) continue;
+    const key = `${want.from}\u0000${want.topic}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const limit = Number.isInteger(want.limit) ? Math.min(Math.max(want.limit, 1), MAX_ITEMS) : DEFAULT_ITEMS;
+    out.push({ from: want.from, topic: want.topic, limit });
+    if (out.length >= MAX_WANTS) break;
+  }
+  return out;
+}
+
+function parseState(raw) {
+  const record = isRecord(raw) ? raw : {};
+  const lastVisit = typeof record.lastVisit === "string" && !Number.isNaN(Date.parse(record.lastVisit)) ? record.lastVisit : null;
+  const after = {};
+  if (isRecord(record.after)) {
+    for (const [k, v] of Object.entries(record.after)) {
+      if (k === "__proto__") continue;
+      const parsed = readStoredBookmark(v);
+      if (parsed.mark !== null) {
+        after[k] = parsed.sender ? { mark: parsed.mark, sender: parsed.sender } : parsed.mark;
+      }
+    }
+  }
+  const revisions = {};
+  if (isRecord(record.revisions)) {
+    for (const [k, v] of Object.entries(record.revisions)) {
+      if (k !== "__proto__" && typeof v === "string" && v.length > 0 && v.length <= MAX_REVISION_LENGTH) {
+        revisions[k] = v;
+      }
+    }
+  }
+  const blocked = {};
+  if (isRecord(record.blocked)) {
+    for (const [k, v] of Object.entries(record.blocked)) {
+      if (
+        k !== "__proto__" &&
+        isRecord(v) &&
+        typeof v.from === "string" &&
+        typeof v.topic === "string" &&
+        (v.after === null || typeof v.after === "string") &&
+        Number.isInteger(v.failures) &&
+        v.failures > 0 &&
+        typeof v.retryAt === "string" &&
+        !Number.isNaN(Date.parse(v.retryAt))
+      ) {
+        blocked[k] = {
+          from: v.from,
+          topic: v.topic,
+          after: v.after,
+          failures: v.failures,
+          retryAt: v.retryAt,
+          error: typeof v.error === "string" ? v.error : "",
+        };
+      }
+    }
+  }
+  return { lastVisit, after, revisions, blocked };
+}
+
+async function loadState(ctx, migrationWants, forceLegacyCheck) {
+  const snap = await ctx.kv.getVersioned(INBOX_STATE_KEY);
+  if (snap !== null) return { state: parseState(snap.value), revision: snap.revision, migrated: false };
+  const state = { lastVisit: null, after: {}, revisions: {}, blocked: {} };
+  const legacyVisit = await ctx.kv.get(LAST_VISIT_KEY);
+  if (typeof legacyVisit === "string" && !Number.isNaN(Date.parse(legacyVisit))) state.lastVisit = legacyVisit;
+  if (state.lastVisit !== null || forceLegacyCheck) {
+    for (const want of migrationWants) {
+      if (want.from === "*") continue;
+      const key = laneKey(want.from, want.topic);
+      const legacy = await ctx.kv.getVersioned(`${BOOKMARK_PREFIX}${key}`);
+      const parsed = readStoredBookmark(legacy?.value);
+      if (parsed.mark !== null) {
+        state.after[key] = parsed.sender ? { mark: parsed.mark, sender: parsed.sender } : parsed.mark;
+        if (typeof legacy?.revision === "string" && legacy.revision.length > 0 && legacy.revision.length <= MAX_REVISION_LENGTH) {
+          state.revisions[key] = legacy.revision;
+        }
+      }
+    }
+  }
+  return { state, revision: null, migrated: true };
+}
+
+async function commitLaneState(ctx, loaded, migrationPair, key, after, claimed, expectedRev, apply) {
+  for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+    const base = attempt === 0 ? loaded : await loadState(ctx, migrationPair, true);
+    const curStored = readStoredBookmark(base.state.after[key]);
+    const curRev = laneRevision(base.state, key);
+    const curRebound = claimed !== null && curStored.sender !== null && curStored.sender !== claimed;
+    if (curRev !== expectedRev) return false;
+    if (curRebound ? after !== null : curStored.mark !== after) return false;
+    if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, base.revision, apply(base.state, curStored, curRev, curRebound))).applied) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const door = (handler) => ({ public: false, permission: "plugins:manage", methods: ["POST"], handler });
@@ -112,97 +235,219 @@ export function outboxDoor(topics) {
 /**
  * The `courier/inbox` route.
  *
- * - `wants`: the topics this plugin listens to, as `[{ from, topic }]`, or a
- *   function of `ctx` returning them. The door adds each one's bookmark.
+ * - `wants`: the topics this plugin listens to, as `[{ from, topic }]` (`from`
+ *   may be `"*"` for any sender of `topic`), or a function of `ctx` returning
+ *   them. Bookmarks (with outbox sender identity and per-lane revisions),
+ *   per-lane retry backoff, and `lastVisit` live in one KV JSON record
+ *   (`courier:state`).
  * - `deliver({ from, topic, items }, ctx)`: saves the items. It must ignore an
- *   item id it already has. The door moves the bookmark only after it returns,
- *   and only from the bookmark the batch was asked from. The compare-and-set
- *   expects the revision the request carried, or, when the request has none,
- *   the revision read before `deliver` runs.
+ *   item id it already has. The door checks `wants` membership, bookmark
+ *   freshness, and per-lane revision before calling `deliver`, moves the
+ *   bookmark only from the bookmark the batch was asked from (expecting the
+ *   carried revision or the revision sampled before `deliver` runs), and backs
+ *   off only that `(from, topic)` lane if `deliver` throws.
  */
 export function inboxDoor({ wants, deliver }) {
   return door(async (first, second) => {
     const { route, ctx } = parts(first, second);
     const input = onlyTheCourier(route);
     if (input.op === "wants") {
-      await ctx.kv.set(LAST_VISIT_KEY, new Date().toISOString());
-      const list = typeof wants === "function" ? await wants(ctx) : wants;
+      const now = Date.now();
+      const list = normalizeWants(typeof wants === "function" ? await wants(ctx) : wants);
+      const loaded = await loadState(ctx, list, false);
+      const { state } = loaded;
+      if (input.kick === true) {
+        if (loaded.migrated && (state.lastVisit !== null || Object.keys(state.after).length > 0)) {
+          await ctx.kv.compareAndSet(INBOX_STATE_KEY, loaded.revision, state);
+        }
+      } else if (loaded.migrated || !state.lastVisit || now - Date.parse(state.lastVisit) >= VISIT_REFRESH_MS) {
+        const updated = { ...state, lastVisit: new Date(now).toISOString() };
+        if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, loaded.revision, updated)).applied) {
+          state.lastVisit = updated.lastVisit;
+        }
+      }
       const answer = [];
-      for (const want of Array.isArray(list) ? list : []) {
-        if (!isRecord(want) || typeof want.from !== "string" || typeof want.topic !== "string") continue;
-        const versioned = await ctx.kv.getVersioned(bookmarkKey(want.from, want.topic));
-        const stored = readStoredBookmark(versioned?.value);
-        const limit = Number.isInteger(want.limit) ? Math.min(Math.max(want.limit, 1), MAX_ITEMS) : DEFAULT_ITEMS;
-        answer.push({
-          from: want.from,
-          topic: want.topic,
-          after: stored.mark,
-          sender: stored.sender,
-          revision: versioned?.revision ?? null,
-          limit,
-        });
+      for (const want of list) {
+        if (want.from === "*") {
+          const suffix = `:${encodeURIComponent(want.topic)}`;
+          const cursors = {};
+          const revisions = {};
+          let hasCursors = false;
+          let hasRevisions = false;
+          for (const [k, v] of Object.entries(state.after)) {
+            const sep = k.indexOf(":");
+            if (sep <= 0 || k.slice(sep) !== suffix) continue;
+            try {
+              const sender = decodeURIComponent(k.slice(0, sep));
+              if (sender && sender !== "__proto__") {
+                const stored = readStoredBookmark(v);
+                if (stored.mark !== null) {
+                  cursors[sender] = stored.mark;
+                  hasCursors = true;
+                  if (Object.hasOwn(state.revisions, k)) {
+                    revisions[sender] = state.revisions[k];
+                    hasRevisions = true;
+                  }
+                }
+              }
+            } catch {
+              // Ignore a malformed manual KV key rather than failing `wants`.
+            }
+          }
+          const blocked = [];
+          for (const entry of Object.values(state.blocked)) {
+            if (entry.topic === want.topic && Date.parse(entry.retryAt) > now) blocked.push(entry.from);
+          }
+          const item = { from: "*", topic: want.topic, after: null, limit: want.limit };
+          if (hasCursors) item.cursors = cursors;
+          if (hasRevisions) item.revisions = revisions;
+          if (blocked.length > 0) item.blocked = blocked;
+          answer.push(item);
+        } else {
+          const key = laneKey(want.from, want.topic);
+          const stored = readStoredBookmark(state.after[key]);
+          const item = {
+            from: want.from,
+            topic: want.topic,
+            after: stored.mark,
+            sender: stored.sender,
+            revision: laneRevision(state, key),
+            limit: want.limit,
+          };
+          const block = Object.hasOwn(state.blocked, key) ? state.blocked[key] : null;
+          if (block && Date.parse(block.retryAt) > now) item.retryAt = block.retryAt;
+          answer.push(item);
+        }
       }
       return { courier: COURIER_VERSION, wants: answer };
     }
     if (input.op === "deliver") {
       const { from, topic, items } = input;
-      const after = typeof input.after === "string" ? input.after : null;
-      const next = typeof input.next === "string" ? input.next : null;
-      if (typeof from !== "string" || typeof topic !== "string" || !Array.isArray(items) || items.length > MAX_ITEMS) {
+      if (
+        typeof from !== "string" ||
+        !from ||
+        from === "*" ||
+        typeof topic !== "string" ||
+        !topic ||
+        !Array.isArray(items) ||
+        items.length > MAX_ITEMS ||
+        (input.after !== undefined && input.after !== null && typeof input.after !== "string") ||
+        (input.next !== undefined && input.next !== null && typeof input.next !== "string")
+      ) {
         throw refuse("BAD_COURIER_REQUEST", "A delivery needs from, topic and at most 100 items.", 400);
       }
-      const key = bookmarkKey(from, topic);
+      const after = typeof input.after === "string" ? input.after : null;
+      const next = typeof input.next === "string" ? input.next : null;
+
+      const declared = normalizeWants(typeof wants === "function" ? await wants(ctx) : wants);
+      if (!declared.some((w) => w.topic === topic && (w.from === from || w.from === "*"))) {
+        throw refuse("UNWANTED_TOPIC", "This inbox did not ask for that sender and topic.", 400);
+      }
+
+      const key = laneKey(from, topic);
+      const migrationWants = declared.some((w) => w.from === from && w.topic === topic)
+        ? declared
+        : [...declared, { from, topic, limit: DEFAULT_ITEMS }];
       const claimed = claimedSender(input);
       const carried = carriedRevision(input);
-      // Record which outbox a pre-upgrade string cursor belongs to, without moving it.
+
+      // Record which outbox a pre-upgrade plain-string cursor belongs to, without moving it.
       if (claimed && items.length === 0 && next === after && after !== null) {
-        const live = await ctx.kv.getVersioned(key);
-        const stored = readStoredBookmark(live?.value);
-        const liveRevision = live?.revision ?? null;
-        if (stored.mark !== after || (stored.sender !== null && stored.sender !== claimed)) {
-          return { courier: COURIER_VERSION, saved: 0, moved: false, bound: false };
+        let expectedRev = carried;
+        for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+          const base = await loadState(ctx, migrationWants, true);
+          const stored = readStoredBookmark(base.state.after[key]);
+          const liveRev = laneRevision(base.state, key);
+          if (expectedRev === undefined) expectedRev = liveRev;
+          if (stored.mark !== after || (stored.sender !== null && stored.sender !== claimed)) {
+            return { courier: COURIER_VERSION, saved: 0, moved: false, bound: false };
+          }
+          if (stored.sender === claimed) {
+            return { courier: COURIER_VERSION, saved: 0, moved: false, bound: true, revision: liveRev };
+          }
+          if (liveRev !== expectedRev) {
+            return { courier: COURIER_VERSION, saved: 0, moved: false, bound: false };
+          }
+          const newRev = nextLaneRevision(liveRev);
+          const nextState = {
+            lastVisit: base.state.lastVisit,
+            after: { ...base.state.after, [key]: { mark: after, sender: claimed } },
+            revisions: { ...base.state.revisions, [key]: newRev },
+            blocked: { ...base.state.blocked },
+          };
+          if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, base.revision, nextState)).applied) {
+            return { courier: COURIER_VERSION, saved: 0, moved: false, bound: true, revision: newRev };
+          }
         }
-        if (stored.sender === claimed) {
-          return { courier: COURIER_VERSION, saved: 0, moved: false, bound: true, revision: liveRevision };
-        }
-        if (carried !== undefined && liveRevision !== carried) {
-          return { courier: COURIER_VERSION, saved: 0, moved: false, bound: false };
-        }
-        const boundWrite = await ctx.kv.compareAndSet(key, carried !== undefined ? carried : liveRevision, { mark: after, sender: claimed });
-        return {
-          courier: COURIER_VERSION,
-          saved: 0,
-          moved: false,
-          bound: boundWrite.applied === true,
-          ...(boundWrite.applied === true && typeof boundWrite.revision === "string" ? { revision: boundWrite.revision } : {}),
-        };
+        return { courier: COURIER_VERSION, saved: 0, moved: false, bound: false };
       }
-      // A legacy delivery carries no revision. Sample the row before `deliver`
-      // awaits and expect that revision afterwards. Sampling after `deliver`
-      // returns lets a cursor that changed and changed back look current.
-      const sampled = carried === undefined ? await ctx.kv.getVersioned(key) : undefined;
-      const saved = Number(await deliver({ from, topic, items }, ctx)) || 0;
-      const live = await ctx.kv.getVersioned(key);
-      const stored = readStoredBookmark(live?.value);
-      const liveRevision = live?.revision ?? null;
-      const expected = carried !== undefined ? carried : (sampled?.revision ?? null);
-      if (liveRevision !== expected) {
-        return { courier: COURIER_VERSION, saved, moved: false };
+
+      // Sample the lane state and revision before `deliver` awaits so a cursor
+      // that changes and changes back while `deliver` runs cannot be overwritten.
+      const loaded = await loadState(ctx, migrationWants, true);
+      const initialStored = readStoredBookmark(loaded.state.after[key]);
+      const initialRev = laneRevision(loaded.state, key);
+      const expectedRev = carried !== undefined ? carried : initialRev;
+      const initialRebound = claimed !== null && initialStored.sender !== null && initialStored.sender !== claimed;
+      // Check bookmark freshness and revision before running `deliver` side effects.
+      if (initialRev !== expectedRev || (initialRebound ? after !== null : initialStored.mark !== after)) {
+        return { courier: COURIER_VERSION, saved: 0, moved: false };
       }
-      const rebound = claimed !== null && stored.sender !== null && stored.sender !== claimed;
+
+      let saved = 0;
+      try {
+        saved = Number(await deliver({ from, topic, items }, ctx)) || 0;
+      } catch (error) {
+        const now = Date.now();
+        const reason = (error instanceof Error ? error.message : String(error ?? "Delivery failed")).slice(0, 200);
+        await commitLaneState(ctx, loaded, migrationWants, key, after, claimed, expectedRev, (state) => {
+          const prev = Object.hasOwn(state.blocked, key) ? state.blocked[key] : null;
+          const failures = prev && prev.after === after ? prev.failures + 1 : 1;
+          const delay = BACKOFF_MS[Math.min(failures - 1, BACKOFF_MS.length - 1)];
+          return {
+            lastVisit: state.lastVisit,
+            after: { ...state.after },
+            revisions: { ...state.revisions },
+            blocked: {
+              ...state.blocked,
+              [key]: { from, topic, after, failures, retryAt: new Date(now + delay).toISOString(), error: reason },
+            },
+          };
+        });
+        throw refuse("DELIVERY_FAILED", reason || "The inbox failed to save the batch.", 500);
+      }
+
+      const shouldMove = next !== null && next !== after;
+      const hadBlocked = Object.hasOwn(loaded.state.blocked, key);
       let moved = false;
       let revision;
-      if (rebound) {
-        if (after === null && next !== null && next !== after) {
-          const wrote = await ctx.kv.compareAndSet(key, expected, { mark: next, sender: claimed });
-          moved = wrote.applied === true;
-          if (moved && typeof wrote.revision === "string") revision = wrote.revision;
-        }
-      } else if (next !== null && next !== after && stored.mark === after) {
-        const sender = claimed ?? stored.sender;
-        const wrote = await ctx.kv.compareAndSet(key, expected, sender ? { mark: next, sender } : next);
-        moved = wrote.applied === true;
-        if (moved && typeof wrote.revision === "string") revision = wrote.revision;
+      if (shouldMove || hadBlocked || loaded.migrated) {
+        const applied = await commitLaneState(
+          ctx,
+          loaded,
+          migrationWants,
+          key,
+          after,
+          claimed,
+          expectedRev,
+          (state, curStored, curRev, curRebound) => {
+            const nextAfter = { ...state.after };
+            const nextRevisions = { ...state.revisions };
+            if (shouldMove) {
+              delete nextAfter[key];
+              const sender = curRebound ? claimed : (claimed ?? curStored.sender);
+              nextAfter[key] = sender ? { mark: next, sender } : next;
+              const newRev = nextLaneRevision(curRev);
+              nextRevisions[key] = newRev;
+              revision = newRev;
+            }
+            const nextBlocked = { ...state.blocked };
+            delete nextBlocked[key];
+            return { lastVisit: state.lastVisit, after: nextAfter, revisions: nextRevisions, blocked: nextBlocked };
+          },
+        );
+        moved = shouldMove && applied;
+        if (!moved) revision = undefined;
       }
       return { courier: COURIER_VERSION, saved, moved, ...(typeof revision === "string" ? { revision } : {}) };
     }
@@ -211,11 +456,29 @@ export function inboxDoor({ wants, deliver }) {
 }
 
 /**
- * Whether the courier is visiting this plugin, for its admin page:
- * `{ state: "visiting" | "late" | "missing", lastVisit }`.
+ * Whether the courier is visiting this plugin, or a lane is backed off, for its
+ * admin page: `{ state: "visiting" | "late" | "missing" | "blocked", lastVisit, blocked }`.
  */
 export async function courierStatus(ctx, now = Date.now()) {
+  const raw = await ctx.kv.get(INBOX_STATE_KEY);
+  if (raw !== null) {
+    const state = parseState(raw);
+    const blocked = Object.values(state.blocked);
+    if (blocked.length > 0) return { state: "blocked", lastVisit: state.lastVisit, blocked };
+    if (!state.lastVisit) return { state: "missing", lastVisit: null, blocked: [] };
+    return {
+      state: now - Date.parse(state.lastVisit) > LATE_AFTER_MS ? "late" : "visiting",
+      lastVisit: state.lastVisit,
+      blocked: [],
+    };
+  }
   const lastVisit = await ctx.kv.get(LAST_VISIT_KEY);
-  if (typeof lastVisit !== "string" || Number.isNaN(Date.parse(lastVisit))) return { state: "missing", lastVisit: null };
-  return { state: now - Date.parse(lastVisit) > LATE_AFTER_MS ? "late" : "visiting", lastVisit };
+  if (typeof lastVisit !== "string" || Number.isNaN(Date.parse(lastVisit))) {
+    return { state: "missing", lastVisit: null, blocked: [] };
+  }
+  return {
+    state: now - Date.parse(lastVisit) > LATE_AFTER_MS ? "late" : "visiting",
+    lastVisit,
+    blocked: [],
+  };
 }
