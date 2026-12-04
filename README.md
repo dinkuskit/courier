@@ -5,31 +5,33 @@ Carries news between the plugins installed in one EmDash store.
 EmDash runs each plugin in its own sandbox, and one plugin cannot call another.
 The store's own server code can reach every plugin from the inside, so the
 courier runs there, about once a minute: it asks each plugin that listens what
-it wants, asks the plugin that sends for news since then, and hands it over in
-round-robin passes while sharing duplicate outbox reads.
-It keeps nothing. Each receiving plugin keeps its bookmarks, per-lane retry
-backoff, and visit timestamp in one KV record (`courier:state`) and ignores
+it wants, asks the plugin that sends for news since then, and hands it over.
+It keeps nothing. Each receiving plugin keeps its own bookmarks and ignores
 news it already has, so a repeated run changes nothing.
 
 It is a stopgap. It retires once EmDash ships plugin events and the plugins
 have moved to them.
 
-The contract a plugin implements is in [docs/doors.md](docs/doors.md).
-
 ## Add it to a store
 
-The DinkusKit store template will run it from the timer it already has. Any other EmDash site on
-Cloudflare, on EmDash 1.4.0 or later:
+The [DinkusKit store template](https://github.com/dinkuskit/template-store) already
+runs the courier from its Cloudflare timer. If you're adding Courier to another
+Cloudflare store on EmDash 1.4.0 or later, install the
+[v0.1.0 release](https://github.com/dinkuskit/courier/releases/tag/v0.1.0):
 
 ```sh
-npm install github:dinkuskit/courier#<tag>
+npm install github:dinkuskit/courier#v0.1.0
 ```
+
+The store and plugin examples below work with that tag. Use the
+[tagged door contract](https://github.com/dinkuskit/courier/blob/v0.1.0/docs/doors.md)
+when developing against it.
 
 **Cloudflare.** Run it from the Worker's `scheduled()` handler, which a once a
 minute Cron Trigger (`"triggers": { "crons": ["* * * * *"] }`) calls:
 
 ```ts
-import { courierKick, courierScheduled } from "@dinkuskit/courier/store";
+import { courierScheduled } from "@dinkuskit/courier/store";
 
 export default {
   // ...your fetch handler
@@ -38,23 +40,7 @@ export default {
 ```
 
 If the Worker already has a `scheduled()` handler, call
-`courierScheduled()(controller, env, ctx)` from it. When a store route writes
-urgent news (such as `order.paid`) and wants sub-second propagation with the
-60-second timer as backstop, hand a targeted kick to `ctx.waitUntil`:
-
-```ts
-ctx.waitUntil(courierKick({ from: "dinkus-commerce", topic: "order.paid" }));
-```
-
-For EmDash Registry installs (whose runtime ids are opaque `r_...` hashes), the
-courier resolves a receiver's requested sender slug (such as `dinkus-commerce`)
-from EmDash's active `_plugin_state.registry_slug` rows and fails closed with
-`SENDER_AMBIGUOUS` if more than one installed outbox matches. A store running
-two installs side by side can pin one explicitly:
-
-```ts
-scheduled: courierScheduled({ senders: { "dinkus-commerce": "r_gshdrqaldna3r7sn" } }),
-```
+`courierScheduled()(controller, env, ctx)` from it.
 
 **Node.** Not yet: self-hosted stores are not supported, and the way a Node
 store runs the courier will be decided when they are.
@@ -73,8 +59,8 @@ export default {
       },
     }),
     "courier/inbox": inboxDoor({
-      // Name a sender slug/id, or "*" to accept the topic from any installed outbox.
-      wants: [{ from: "*", topic: "order.shipped" }],
+      // Use the installed sender's plugin id.
+      wants: [{ from: "dinkus-commerce", topic: "order.shipped" }],
       deliver: async ({ items }, ctx) => {
         // Save each item once, skipping ids already saved; return how many were new.
       },
@@ -84,8 +70,21 @@ export default {
 ```
 
 `courierStatus(ctx)` tells a receiving plugin's admin page whether the courier
-is `"visiting"`, `"late"`, `"missing"`, or `"blocked"` (with per-lane retry
-details when `deliver` threw).
+is `"visiting"`, `"late"`, or `"missing"`.
+
+## Available on `main`, not in v0.1.0
+
+- **Registry sender lookup.** Newer revisions can resolve a requested Registry slug
+  to its installed `r_...` id and report `SENDER_AMBIGUOUS` if more than one
+  outbox matches. A store can select one explicitly with `courierScheduled({ senders })`.
+  The starter's existing pin includes this lookup, but not the features below.
+- **Targeted delivery.** Import `courierKick` from `@dinkuskit/courier/store` and
+  call `ctx.waitUntil(courierKick({ from: "dinkus-commerce", topic: "order.paid" }))`
+  after saving urgent news. Keep the scheduled timer as the backstop.
+- **Wildcard subscriptions and retry status.** Receivers can use `from: "*"`
+  for a topic and see `"blocked"` with per-lane retry details in `courierStatus(ctx)`.
+
+See the [door contract on `main`](docs/doors.md) for current source behavior.
 
 ## Proof
 
