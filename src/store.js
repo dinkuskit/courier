@@ -16,7 +16,11 @@ import { runCourier } from "./index.js";
 
 const DEFAULT_KICK_HANDOFFS = 2;
 
-let running = null;
+/** A run still open this long has missed its minute; the next call may start again. */
+const ABANDONED_AFTER_MS = 60_000;
+
+let flight = null;
+let share = false;
 const kicking = new Map();
 
 function logReport(report) {
@@ -35,21 +39,38 @@ async function executeRun(options) {
   return report;
 }
 
-/**
- * One courier run against the store's EmDash runtime. A run already going in
- * this process is shared instead of starting a second one. Never rejects.
- */
-export function courierTick(options = {}) {
-  if (running) return running;
-  running = executeRun(options)
+function begin(options) {
+  const gate = {};
+  const promise = Promise.resolve()
+    .then(() => executeRun(options))
     .catch((error) => {
       console.warn("[courier] the run failed:", error instanceof Error ? error.message : String(error));
       return null;
     })
     .finally(() => {
-      running = null;
+      if (flight?.gate === gate) flight = null;
     });
-  return running;
+  flight = { gate, promise, startedAt: Date.now() };
+  return promise;
+}
+
+/**
+ * One courier run against the store's EmDash runtime. Calls made before this
+ * one yields share that run. A call that arrives later, while it is still
+ * going, does not receive its promise: a Worker settles a promise only in the
+ * invocation that created it, so a later minute awaiting a cancelled run would
+ * never finish. A run still unsettled after a minute is abandoned and the next
+ * call starts again. Never rejects.
+ */
+export function courierTick(options = {}) {
+  if (flight && Date.now() - flight.startedAt >= ABANDONED_AFTER_MS) flight = null;
+  if (flight && share) return flight.promise;
+  if (flight) return Promise.resolve(null);
+  share = true;
+  Promise.resolve().then(() => {
+    share = false;
+  });
+  return begin(options);
 }
 
 /**
@@ -87,11 +108,13 @@ export function courierKick(options = {}) {
 /**
  * A Worker `scheduled()` handler, or a step to call from one:
  * `scheduled: courierScheduled()`, or `courierScheduled()(controller, env, ctx)`.
+ * An overlapping minute does not take the in-flight promise, and does not pass
+ * that promise to `waitUntil`.
  */
 export function courierScheduled(options = {}) {
   return (_controller, _env, ctx) => {
     const run = courierTick(options);
-    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(run);
+    if (flight && run === flight.promise && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(run);
     return run;
   };
 }
