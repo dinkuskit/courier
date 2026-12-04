@@ -1,18 +1,27 @@
 /**
- * Where the courier runs in a store: `courierScheduled()` from the Cloudflare
- * Worker's `scheduled()` handler, which the store's once-a-minute timer calls.
- * It reaches EmDash through `withEmDashRuntime()`, EmDash's own entry point for
+ * Where the courier runs in a store:
+ * - `courierScheduled()` from the Cloudflare Worker's `scheduled()` handler,
+ *   which the store's once-a-minute timer calls as the guaranteed backstop;
+ * - `courierKick({ from, topic })` inside `ctx.waitUntil(...)` right after a
+ *   route writes urgent news (such as `order.paid`), carrying only that topic
+ *   within a small handoff budget so the request stays under Cloudflare Free's
+ *   50-D1-query ceiling.
+ *
+ * Both reach EmDash through `withEmDashRuntime()`, EmDash's own entry point for
  * work outside a request, so a run needs nobody signed in. (A Node store's way
  * to run it waits until self-hosted stores are supported.)
  */
 
 import { runCourier } from "./index.js";
 
+const DEFAULT_KICK_HANDOFFS = 2;
+
 /** A run still open this long has missed its minute; the next call may start again. */
 const ABANDONED_AFTER_MS = 60_000;
 
 let flight = null;
 let share = false;
+const kicking = new Map();
 
 function logReport(report) {
   if (!report) return;
@@ -23,15 +32,17 @@ function logReport(report) {
   if (report.unfinished) console.warn("[courier] more news is waiting; the next run carries it");
 }
 
+async function executeRun(options) {
+  const withRuntime = options.withEmDashRuntime ?? (await import("emdash/middleware")).withEmDashRuntime;
+  const report = await withRuntime((runtime) => runCourier(runtime, options));
+  logReport(report);
+  return report;
+}
+
 function begin(options) {
   const gate = {};
   const promise = Promise.resolve()
-    .then(async () => {
-      const withRuntime = options.withEmDashRuntime ?? (await import("emdash/middleware")).withEmDashRuntime;
-      const report = await withRuntime((runtime) => runCourier(runtime, options));
-      logReport(report);
-      return report;
-    })
+    .then(() => executeRun(options))
     .catch((error) => {
       console.warn("[courier] the run failed:", error instanceof Error ? error.message : String(error));
       return null;
@@ -60,6 +71,38 @@ export function courierTick(options = {}) {
     share = false;
   });
   return begin(options);
+}
+
+/**
+ * Best-effort immediate delivery for one emitted topic (and optional sender),
+ * meant for `ctx.waitUntil(courierKick({ from, topic }))` right after a write.
+ * Defaults to 2 handoffs and never updates `lastVisit` or blocks `courierTick`.
+ * Never rejects; the 60s scheduled run remains the durability backstop.
+ */
+export function courierKick(options = {}) {
+  const topic = typeof options?.topic === "string" ? options.topic.trim() : "";
+  const from = typeof options?.from === "string" ? options.from.trim() : "";
+  if (!topic) return Promise.resolve(null);
+  const key = `${from || "*"}\u0000${topic}`;
+  const active = kicking.get(key);
+  if (active) return active;
+
+  const run = executeRun({
+    ...options,
+    ...(from ? { from } : {}),
+    topic,
+    kick: true,
+    limits: { handoffsPerRun: DEFAULT_KICK_HANDOFFS, ...options.limits },
+  })
+    .catch((error) => {
+      console.warn("[courier] the kick failed:", error instanceof Error ? error.message : String(error));
+      return null;
+    })
+    .finally(() => {
+      kicking.delete(key);
+    });
+  kicking.set(key, run);
+  return run;
 }
 
 /**

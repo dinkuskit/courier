@@ -5,9 +5,11 @@ Carries news between the plugins installed in one EmDash store.
 EmDash runs each plugin in its own sandbox, and one plugin cannot call another.
 The store's own server code can reach every plugin from the inside, so the
 courier runs there, about once a minute: it asks each plugin that listens what
-it wants, asks the plugin that sends for news since then, and hands it over.
-It keeps nothing. Each receiving plugin keeps its own bookmark and ignores news
-it already has, so a repeated run changes nothing.
+it wants, asks the plugin that sends for news since then, and hands it over in
+round-robin passes while sharing duplicate outbox reads.
+It keeps nothing. Each receiving plugin keeps its bookmarks, per-lane retry
+backoff, and visit timestamp in one KV record (`courier:state`) and ignores
+news it already has, so a repeated run changes nothing.
 
 It is a stopgap. It retires once EmDash ships plugin events and the plugins
 have moved to them.
@@ -27,7 +29,7 @@ npm install github:dinkuskit/courier#<tag>
 minute Cron Trigger (`"triggers": { "crons": ["* * * * *"] }`) calls:
 
 ```ts
-import { courierScheduled } from "@dinkuskit/courier/store";
+import { courierKick, courierScheduled } from "@dinkuskit/courier/store";
 
 export default {
   // ...your fetch handler
@@ -36,7 +38,13 @@ export default {
 ```
 
 If the Worker already has a `scheduled()` handler, call
-`courierScheduled()(controller, env, ctx)` from it.
+`courierScheduled()(controller, env, ctx)` from it. When a store route writes
+urgent news (such as `order.paid`) and wants sub-second propagation with the
+60-second timer as backstop, hand a targeted kick to `ctx.waitUntil`:
+
+```ts
+ctx.waitUntil(courierKick({ from: "dinkus-commerce", topic: "order.paid" }));
+```
 
 For EmDash Registry installs (whose runtime ids are opaque `r_...` hashes), the
 courier resolves a receiver's requested sender slug (such as `dinkus-commerce`)
@@ -65,7 +73,8 @@ export default {
       },
     }),
     "courier/inbox": inboxDoor({
-      wants: [{ from: "dinkus-commerce", topic: "order.shipped" }],
+      // Name a sender slug/id, or "*" to accept the topic from any installed outbox.
+      wants: [{ from: "*", topic: "order.shipped" }],
       deliver: async ({ items }, ctx) => {
         // Save each item once, skipping ids already saved; return how many were new.
       },
@@ -75,7 +84,8 @@ export default {
 ```
 
 `courierStatus(ctx)` tells a receiving plugin's admin page whether the courier
-is visiting, is late, or is missing.
+is `"visiting"`, `"late"`, `"missing"`, or `"blocked"` (with per-lane retry
+details when `deliver` threw).
 
 ## Proof
 
