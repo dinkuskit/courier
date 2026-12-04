@@ -31,7 +31,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   itemsPerHandoff: 50,
   /** The most items a receiver may ask for in one handoff. */
   maxItemsPerHandoff: 100,
-  /** Handoffs (batches with news given to a receiver) in one run, across every receiver. An empty answer is no handoff. */
+  /** Handoffs (nonempty batches the receiver accepts) in one run, across every receiver. An empty answer or a refused delivery is no handoff. */
   handoffsPerRun: 20,
   /** Topics one receiver may ask for. */
   wantsPerReceiver: 20,
@@ -46,6 +46,7 @@ export const DEFAULT_LIMITS = Object.freeze({
 });
 
 const ORIGIN = "http://courier.internal";
+const MAX_REVISION_LENGTH = 128;
 const encoder = new TextEncoder();
 
 function isRecord(value) {
@@ -58,6 +59,10 @@ function isName(value, limits) {
 
 function isBookmark(value, limits) {
   return value === null || (typeof value === "string" && value.length <= limits.bookmarkLength);
+}
+
+function isRevision(value) {
+  return value === null || (typeof value === "string" && value.length > 0 && value.length <= MAX_REVISION_LENGTH);
 }
 
 /**
@@ -162,15 +167,46 @@ function readWants(data, limits, now) {
         if (isName(sender, limits) && isBookmark(mark, limits)) cursors.set(sender, mark);
       }
     }
+    const revisions = new Map();
+    const hasRevisions = want.from === "*" && isRecord(want.revisions);
+    if (hasRevisions) {
+      for (const [sender, rev] of Object.entries(want.revisions)) {
+        if (isName(sender, limits) && isRevision(rev)) revisions.set(sender, rev);
+      }
+    }
     const blocked = new Set();
     if (want.from === "*" && Array.isArray(want.blocked)) {
       for (const sender of want.blocked) {
         if (isName(sender, limits)) blocked.add(sender);
       }
     }
-    wants.push({ from: want.from, topic: want.topic, after, limit, backedOff, cursors, blocked });
+    const entry = { from: want.from, topic: want.topic, after, limit, backedOff, cursors, revisions, hasRevisions, blocked };
+    if (want.from !== "*") {
+      if (Object.hasOwn(want, "sender")) {
+        entry.sender = typeof want.sender === "string" && isName(want.sender, limits) ? want.sender : null;
+      }
+      if (Object.hasOwn(want, "revision") && isRevision(want.revision)) {
+        entry.revision = want.revision;
+      }
+    }
+    wants.push(entry);
   }
   return wants;
+}
+
+function handoffBody(from, topic, senderId, after, next, items, revision) {
+  const body = {
+    courier: COURIER_VERSION,
+    op: "deliver",
+    from,
+    topic,
+    items,
+    after,
+    next,
+    sender: senderId,
+  };
+  if (revision !== undefined) body.revision = revision;
+  return body;
 }
 
 /**
@@ -380,6 +416,11 @@ export async function runCourier(runtime, options = {}) {
           senderId,
           deliverFrom: senderId,
           after: want.cursors.has(senderId) ? want.cursors.get(senderId) : want.after,
+          revision: want.hasRevisions
+            ? (want.revisions.has(senderId) ? want.revisions.get(senderId) : null)
+            : undefined,
+          needsAdoption: false,
+          barePages: 0,
           wildcard: true,
         }));
         if (slotSenders.length > 0) {
@@ -395,11 +436,28 @@ export async function runCourier(runtime, options = {}) {
         }
         if (targetSenderId !== null && resolved.id !== targetSenderId) continue;
         if (want.backedOff) continue;
+        let after = want.after;
+        const revision = Object.hasOwn(want, "revision") ? want.revision : undefined;
+        let needsAdoption = false;
+        if (typeof want.sender === "string" && want.sender !== resolved.id) {
+          // This cursor was saved for a different outbox. The new one starts from the beginning.
+          after = null;
+        } else if (want.sender === null && after !== null) {
+          needsAdoption = true;
+        }
         receiverSlots.push({
           receiver,
           topic: want.topic,
           limit: want.limit,
-          senders: [{ senderId: resolved.id, deliverFrom: want.from, after: want.after, wildcard: false }],
+          senders: [{
+            senderId: resolved.id,
+            deliverFrom: want.from,
+            after,
+            revision,
+            needsAdoption,
+            barePages: 0,
+            wildcard: false,
+          }],
         });
       }
     }
@@ -427,12 +485,14 @@ export async function runCourier(runtime, options = {}) {
     const slot = queue[index];
     while (slot.senders.length > 0) {
       const sub = slot.senders[0];
-      // Only handoffs spend the budget; if budget is 0, still clear already-cached empty senders in memory.
+      // Only a nonempty accepted handoff spends the budget; if budget is 0, still clear already-cached empty senders in memory.
       if (budget <= 0) {
-        const cached = peekCachedOutbox(outboxCache, unknownTopics, sub.senderId, slot.topic, sub.after, slot.limit);
+        const cached = sub.needsAdoption
+          ? null
+          : peekCachedOutbox(outboxCache, unknownTopics, sub.senderId, slot.topic, sub.after, slot.limit);
         if (
           cached !== null &&
-          ((cached.ok && cached.batch.items.length === 0 && cached.batch.next === sub.after) ||
+          ((cached.ok && cached.batch.items.length === 0 && (cached.batch.next === null || cached.batch.next === sub.after)) ||
             (!cached.ok && sub.wildcard && cached.code === "UNKNOWN_TOPIC"))
         ) {
           slot.senders.shift();
@@ -441,6 +501,28 @@ export async function runCourier(runtime, options = {}) {
         report.unfinished = true;
         return report;
       }
+
+      if (sub.needsAdoption) {
+        sub.needsAdoption = false;
+        const stamp = await knock(
+          runtime,
+          slot.receiver,
+          INBOX_ROUTE,
+          handoffBody(sub.deliverFrom, slot.topic, sub.senderId, sub.after, sub.after, [], sub.revision),
+        );
+        if (!stamp.ok) {
+          problems.push({ plugin: slot.receiver, code: stamp.code, route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
+          slot.senders.shift();
+          continue;
+        }
+        if (stamp.data?.bound !== true) {
+          report.unfinished = true;
+          slot.senders.shift();
+          continue;
+        }
+        if (isRevision(stamp.data.revision)) sub.revision = stamp.data.revision;
+      }
+
       const polled = await pollOutbox(
         runtime,
         outboxCache,
@@ -459,35 +541,55 @@ export async function runCourier(runtime, options = {}) {
         continue;
       }
       const { batch } = polled;
-      if (batch.items.length === 0 && batch.next === sub.after) {
+      const advanced = batch.next !== null && batch.next !== sub.after;
+      if (batch.items.length === 0 && !advanced) {
+        slot.senders.shift();
+        continue;
+      }
+      if (batch.items.length === 0 && sub.barePages >= limits.handoffsPerRun) {
+        report.unfinished = true;
         slot.senders.shift();
         continue;
       }
 
-      budget -= 1;
+      const stalled = batch.items.length > 0 && batch.more === true && !advanced;
       slot.senders.shift();
-      const given = await knock(runtime, slot.receiver, INBOX_ROUTE, {
-        courier: COURIER_VERSION,
-        op: "deliver",
-        from: sub.deliverFrom,
-        topic: slot.topic,
-        items: batch.items,
-        after: sub.after,
-        next: batch.next,
-      });
+      const given = await knock(
+        runtime,
+        slot.receiver,
+        INBOX_ROUTE,
+        handoffBody(sub.deliverFrom, slot.topic, sub.senderId, sub.after, batch.next, batch.items, sub.revision),
+      );
       if (!given.ok) {
         problems.push({ plugin: slot.receiver, code: given.code, route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
       } else {
-        report.handoffs += 1;
-        if (given.data.moved === false) {
-          const saved = Number.isInteger(given.data.saved) && given.data.saved > 0 ? given.data.saved : 0;
-          report.delivered += saved;
+        const rejected = given.data?.moved === false;
+        const saved = Number.isInteger(given.data?.saved) && given.data.saved > 0
+          ? Math.min(given.data.saved, batch.items.length)
+          : 0;
+        if (batch.items.length > 0) {
+          if (!rejected) {
+            budget -= 1;
+            report.handoffs += 1;
+            report.delivered += batch.items.length;
+          } else if (saved > 0) {
+            budget -= 1;
+            report.handoffs += 1;
+            report.delivered += saved;
+          }
+        }
+        if (stalled) {
+          report.unfinished = true;
+          problems.push({ plugin: sub.senderId, code: "STALLED", route: OUTBOX_ROUTE, topic: slot.topic });
+        } else if (rejected || !advanced) {
+          // `{ moved: false }` is the inbox refusing the cursor. Do not keep paging from `next`.
+          if (rejected && batch.more && advanced) report.unfinished = true;
         } else {
-          report.delivered += batch.items.length;
-          // A sender that says "more" without moving its bookmark would loop; the rest waits for the next run.
-          const moved = batch.next !== sub.after;
+          if (batch.items.length === 0) sub.barePages += 1;
           sub.after = batch.next;
-          if (batch.more && batch.next !== null && moved) {
+          if (isRevision(given.data.revision)) sub.revision = given.data.revision;
+          else sub.revision = undefined;
+          if (batch.more && batch.next !== null) {
             slot.senders.push(sub);
           }
         }

@@ -299,14 +299,18 @@ describe("what the courier refuses to carry", () => {
   test("a sender that says 'more' without moving its bookmark does not loop", async () => {
     let asked = 0;
     const runtime = fakeRuntime({
-      "reviews courier/inbox": (body) => (body.op === "wants" ? wantsShop : { success: true, data: { courier: 1, saved: 1 } }),
+      "reviews courier/inbox": (body) => (body.op === "wants"
+        ? { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: "same" }] } }
+        : { success: true, data: { courier: 1, saved: 1, moved: false } }),
       "shop courier/outbox": () => {
         asked += 1;
         return { success: true, data: { courier: 1, items: [item(`x${asked}`)], next: "same", more: true } };
       },
     });
-    await runCourier(runtime);
-    expect(asked).toBe(2);
+    const report = await runCourier(runtime);
+    expect(asked).toBe(1);
+    expect(report.unfinished).toBe(true);
+    expect(report.problems.map((problem) => problem.code)).toEqual(["STALLED"]);
   });
 });
 
@@ -355,7 +359,7 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
       deliver: async ({ items }) => items.length,
     });
     const first = await door.handler({ input: { courier: 1, op: "wants" } }, { kv: store });
-    expect(first.wants).toEqual([{ from: "shop", topic: "order.shipped", after: "42", limit: 50 }]);
+    expect(first.wants).toEqual([{ from: "shop", topic: "order.shipped", after: "42", sender: null, revision: "r2", limit: 50 }]);
     expect(store.raw(INBOX_STATE_KEY).after).toEqual({ "shop:order.shipped": "42" });
 
     store.resetStats();
@@ -496,7 +500,7 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
     });
     const report = await runCourier(runtime);
     expect(outboxReads).toBe(1);
-    expect(report).toMatchObject({ receivers: 2, handoffs: 2, delivered: 1, unfinished: false });
+    expect(report).toMatchObject({ receivers: 2, handoffs: 1, delivered: 1, unfinished: true });
   });
 
   test("backs off a failing (sender, topic) lane along 1m -> 2m -> 5m -> 15m -> 60m without skipping orders or blocking other lanes", async () => {
@@ -575,7 +579,7 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
     const recovered = await runCourier(runtime);
     expect(recovered.problems).toEqual([]);
     expect(katanaReceived).toEqual(["ord-1001", "ord-1002"]);
-    expect(katanaStore.raw(INBOX_STATE_KEY).after["shop:order.paid"]).toBe("2");
+    expect(katanaStore.raw(INBOX_STATE_KEY).after["shop:order.paid"]).toEqual({ mark: "2", sender: "shop" });
     expect(await courierStatus({ kv: katanaStore }, nowMs)).toMatchObject({ state: "visiting", blocked: [] });
   });
 
@@ -627,8 +631,8 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
     expect(await runCourier(multi)).toMatchObject({ receivers: 1, handoffs: 2, delivered: 3, problems: [] });
     expect(received).toEqual(["shop-pos:p1", "shop-pos:p2", "shop-web:w1"]);
     expect(katanaStore.raw(INBOX_STATE_KEY).after).toEqual({
-      "shop-pos:order.paid": "pos-9",
-      "shop-web:order.paid": "web-1",
+      "shop-pos:order.paid": { mark: "pos-9", sender: "shop-pos" },
+      "shop-web:order.paid": { mark: "web-1", sender: "shop-web" },
     });
 
     // Next tick sends saved per-sender cursors and delivers nothing twice.
@@ -706,9 +710,12 @@ describe("door helpers in a sandboxed plugin", () => {
     const deliver = vi.fn(async ({ items }) => items.length);
     const door = inboxDoor({ wants: [{ from: "shop", topic: "order.shipped" }], deliver });
     const call = (input) => door.handler({ input: { courier: 1, ...input } }, { kv: store });
-    expect(await call({ op: "wants" })).toEqual({ courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: null, limit: 50 }] });
+    expect(await call({ op: "wants" })).toEqual({
+      courier: 1,
+      wants: [{ from: "shop", topic: "order.shipped", after: null, sender: null, revision: null, limit: 50 }],
+    });
     expect(await call({ op: "deliver", from: "shop", topic: "order.shipped", items: [item("a")], after: null, next: "1" }))
-      .toEqual({ courier: 1, saved: 1, moved: true });
+      .toMatchObject({ courier: 1, saved: 1, moved: true });
     // An older run, asked from the empty bookmark, arrives late: pre-deliver CAS skips deliver() completely.
     expect(await call({ op: "deliver", from: "shop", topic: "order.shipped", items: [item("a")], after: null, next: "1" }))
       .toEqual({ courier: 1, saved: 0, moved: false });
@@ -745,8 +752,8 @@ describe("door helpers in a sandboxed plugin", () => {
     unblockFirst();
     const rPaid = await pPaid;
 
-    expect(rCms).toEqual({ courier: 1, saved: 1, moved: true });
-    expect(rPaid).toEqual({ courier: 1, saved: 1, moved: true });
+    expect(rCms).toMatchObject({ courier: 1, saved: 1, moved: true });
+    expect(rPaid).toMatchObject({ courier: 1, saved: 1, moved: true });
     expect(store.raw(INBOX_STATE_KEY).after).toEqual({
       "cms:product.published": "5",
       "shop:order.paid": "10",

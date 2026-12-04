@@ -33,6 +33,12 @@ async function reviewsKv(key) {
   return row ? JSON.parse(row.value) : null;
 }
 
+function cursorOf(stored) {
+  if (typeof stored === "string") return stored;
+  if (stored && typeof stored === "object" && typeof stored.mark === "string") return stored.mark;
+  return null;
+}
+
 async function reviewsBookmark(from = SHOP, topic = "order.shipped") {
   const state = await reviewsKv(INBOX_STATE_KEY);
   return state?.after?.[`${encodeURIComponent(from)}:${encodeURIComponent(topic)}`] ?? null;
@@ -61,7 +67,7 @@ describe("delivering with nobody signed in", () => {
     const report = await runCourier(store.runtime);
     expect(report).toMatchObject({ receivers: 1, handoffs: 1, delivered: 3, unfinished: false });
     expect(await invites()).toEqual(["order-1:shipment-1", "order-2:shipment-1", "order-3:shipment-1"]);
-    expect(await reviewsBookmark()).toBe("3");
+    expect(await reviewsBookmark()).toEqual({ mark: "3", sender: SHOP });
     const optionRows = await store.runtime.db.selectFrom("options").select(["name"])
       .where("name", "like", `plugin:${REVIEWS}:courier:%`).execute();
     expect(optionRows.map((row) => row.name)).toEqual([`plugin:${REVIEWS}:${INBOX_STATE_KEY}`]);
@@ -82,7 +88,28 @@ describe("delivering with nobody signed in", () => {
     const report = await runCourier(store.runtime);
     expect(report.delivered).toBe(2);
     expect(await invites()).toHaveLength(4);
-    expect(await reviewsBookmark()).toBe("4");
+    expect(cursorOf(await reviewsBookmark())).toBe("4");
+  });
+
+  test("a bookmark saved as a plain string still resumes and then advances", async () => {
+    await store.runtime.db.insertInto("options").values([
+      {
+        name: `plugin:${REVIEWS}:courier:last-visit`,
+        value: JSON.stringify("2026-12-02T11:58:00.000Z"),
+        revision: "legacy-visit-1",
+      },
+      {
+        name: `plugin:${REVIEWS}:courier:after:${SHOP}:order.shipped`,
+        value: JSON.stringify("2"),
+        revision: "legacy-bookmark-1",
+      },
+    ]).execute();
+    await ship(1, 4);
+    const report = await runCourier(store.runtime);
+    expect(report).toMatchObject({ delivered: 2, unfinished: false });
+    expect(report.problems.filter((problem) => problem.code !== "PUBLIC_DOOR")).toEqual([]);
+    expect(await invites()).toEqual(["order-3:shipment-1", "order-4:shipment-1"]);
+    expect(await reviewsBookmark()).toEqual({ mark: "4", sender: SHOP });
   });
 
   test("a backlog moves 50 at a time and stops at the run's limit; the next run carries the rest", async () => {
@@ -109,7 +136,7 @@ describe("delivering with nobody signed in", () => {
       }));
     expect(repeat).toMatchObject({ success: true, data: { courier: 1, saved: 0, moved: false } });
     expect(await invites()).toHaveLength(2);
-    expect(await reviewsBookmark()).toBe("2");
+    expect(cursorOf(await reviewsBookmark())).toBe("2");
   });
 
   test("the receiver can tell when the courier last came, and targeted kicks do not fake a scheduled visit", async () => {
@@ -299,8 +326,8 @@ describe("delivering with nobody signed in", () => {
       .where("name", "=", `plugin:test-katana:${INBOX_STATE_KEY}`).executeTakeFirst();
     const katanaState = JSON.parse(katanaStateRow.value);
     expect(katanaState.after).toEqual({
-      [`${SHOP}:order.paid`]: "43",
-      [`${SHOP}:order.shipped`]: "81",
+      [`${SHOP}:order.paid`]: { mark: "43", sender: SHOP },
+      [`${SHOP}:order.shipped`]: { mark: "81", sender: SHOP },
     });
     const processedRows = await store.runtime.db.selectFrom("_plugin_storage").select(["id"])
       .where("plugin_id", "=", "test-katana").where("collection", "=", "processed").execute();

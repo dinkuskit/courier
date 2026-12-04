@@ -23,9 +23,11 @@ export default {
       public: false, permission: "plugins:manage", methods: ["POST"],
       handler: async (_route, ctx) => {
         const state = await ctx.kv.get(INBOX_STATE_KEY);
+        const stored = state?.after?.["proof-sender:order.shipped"];
+        const bookmark = typeof stored === "string" ? stored : stored?.mark ?? null;
         return {
           got: (await ctx.kv.list("got:")).map((entry) => entry.key).sort(),
-          bookmark: state?.after?.["proof-sender:order.shipped"] ?? null,
+          bookmark,
         };
       },
     },
