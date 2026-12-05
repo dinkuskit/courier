@@ -227,9 +227,10 @@ answers `{ "courier": 1, "saved": 1, "moved": true, "revision": "9d02" }`.
 A batch that is out of shape (an item over 8 KB, a repeated or missing id, a
 bad time, more items than were asked for) is not delivered, so the receiver's bookmark
 stays where it was. A concrete sender that is not installed is reported as
-`SENDER_MISSING`. A page of items that says `more: true` without a new cursor
-leaves the run unfinished and is reported as `STALLED`. An empty page and a
-refused delivery do not spend a handoff.
+`SENDER_MISSING`. Any page that says `more: true` without a new cursor, even
+an empty page, leaves the run unfinished and is reported as `STALLED`. An
+empty page with a new cursor can continue the scan. Empty pages and refused
+deliveries do not spend a handoff.
 
 ### Targeted post-write kick (`courierKick`)
 

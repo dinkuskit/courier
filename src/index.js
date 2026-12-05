@@ -543,6 +543,10 @@ export async function runCourier(runtime, options = {}) {
       const { batch } = polled;
       const advanced = batch.next !== null && batch.next !== sub.after;
       if (batch.items.length === 0 && !advanced) {
+        if (batch.more) {
+          report.unfinished = true;
+          problems.push({ plugin: sub.senderId, code: "STALLED", route: OUTBOX_ROUTE, topic: slot.topic });
+        }
         slot.senders.shift();
         continue;
       }
