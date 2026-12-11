@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { findDoors, runCourier } from "../src/index.js";
 import { INBOX_STATE_KEY, courierStatus, inboxDoor, outboxDoor } from "../src/doors.js";
-import { courierKick } from "../src/store.js";
+import { courierKick, courierScheduled } from "../src/store.js";
 import { admin, bystander, careless, REVIEWS, reviews, SHOP, shop } from "./fixtures.js";
 import { startStore } from "./harness.js";
 
@@ -71,6 +71,49 @@ describe("delivering with nobody signed in", () => {
     const optionRows = await store.runtime.db.selectFrom("options").select(["name"])
       .where("name", "like", `plugin:${REVIEWS}:courier:%`).execute();
     expect(optionRows.map((row) => row.name)).toEqual([`plugin:${REVIEWS}:${INBOX_STATE_KEY}`]);
+  });
+
+  test("a scheduled scan reports an empty stalled page and resumes from the saved bookmark", async () => {
+    await store.stop();
+    let advanceFilteredPage = false;
+    const originalOutbox = shop.routes["courier/outbox"];
+    const filteredPage = outboxDoor({
+      "order.shipped": async ({ after }) => ({ items: [], next: advanceFilteredPage ? "2" : after, more: true }),
+    });
+    const filteredShop = definePlugin({
+      ...shop,
+      routes: {
+        ...shop.routes,
+        "courier/outbox": {
+          ...originalOutbox,
+          handler: (route, ctx) => (route.input.after === "1" ? filteredPage : originalOutbox).handler(route, ctx),
+        },
+      },
+    });
+    store = await startStore([filteredShop, reviews]);
+    const scheduled = courierScheduled({ withEmDashRuntime: async (fn) => fn(store.runtime) });
+    const tick = () => scheduled({}, {}, { waitUntil() {} });
+
+    await ship(1, 1);
+    expect(await tick()).toMatchObject({ handoffs: 1, delivered: 1, unfinished: false, problems: [] });
+    await ship(3, 1);
+    const stalled = await tick();
+    const stalledBookmark = await reviewsBookmark();
+    const stalledInvites = await invites();
+
+    advanceFilteredPage = true;
+    const recovered = await tick();
+    const quiet = await tick();
+    expect(stalled).toMatchObject({
+      handoffs: 0, delivered: 0, unfinished: true,
+      problems: [{ plugin: SHOP, code: "STALLED", route: "courier/outbox", topic: "order.shipped" }],
+    });
+    expect(stalledBookmark).toEqual({ mark: "1", sender: SHOP });
+    expect(stalledInvites).toEqual(["order-1:shipment-1"]);
+    expect(recovered).toMatchObject({ handoffs: 1, delivered: 1, unfinished: false, problems: [] });
+    expect(quiet).toMatchObject({ handoffs: 0, delivered: 0, unfinished: false, problems: [] });
+    expect(await reviewsBookmark()).toEqual({ mark: "3", sender: SHOP });
+    expect(await invites()).toEqual(["order-1:shipment-1", "order-3:shipment-1"]);
   });
 
   test("a second run with nothing new hands nothing over", async () => {
