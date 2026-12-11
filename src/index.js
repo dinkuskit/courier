@@ -293,7 +293,11 @@ function peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit) {
   const entries = cache.get(`${topicKey}\u0000${after === null ? "\u0001null" : after}`);
   if (!entries) return null;
   for (const entry of entries) {
-    if (!entry.outcome.ok) return entry.outcome;
+    if (!entry.outcome.ok) {
+      // A refusal for one page size does not decide whether another size can be read.
+      if (entry.limit === limit) return entry.outcome;
+      continue;
+    }
     const { batch } = entry.outcome;
     if (entry.limit === limit || (entry.limit >= limit && batch.items.length <= limit) || (entry.limit < limit && !batch.more)) {
       return entry.outcome;
@@ -303,8 +307,8 @@ function peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit) {
 }
 
 /**
- * Fetches one outbox batch, deduplicating identical `(senderId, topic, after)`
- * reads within the same courier run so multiple listeners share one D1 read.
+ * Fetches one outbox batch, sharing compatible reads for the same sender,
+ * topic and bookmark within the run.
  */
 async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic, after, limit) {
   const cached = peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit);
