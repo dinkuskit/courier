@@ -219,10 +219,11 @@ answers `{ "courier": 1, "saved": 1, "moved": true, "revision": "9d02" }`.
    lanes that are not currently in retry backoff.
 3. Deliver **round-robin**—at most **1 batch per lane per pass**—adopting any
    plain-string bookmark when `sender` is `null` before polling its outbox, and
-   caching identical `(sender, topic, after)` outbox reads within the tick so
-   multiple subscribers share a single D1 query. Lanes with `more: true` rejoin
-   the back of the queue until `handoffsPerRun` is reached; the next run carries
-   the rest.
+   sharing outbox reads for the same sender, topic and bookmark when the page
+   fits both receivers. A refused read is only shared with requests of the
+   same size; an unknown topic still applies to every size. Lanes with
+   `more: true` rejoin the back of the queue until `handoffsPerRun` is reached;
+   the next run carries the rest.
 
 A batch that is out of shape (an item over 8 KB, a repeated or missing id, a
 bad time, more items than were asked for) is not delivered, so the receiver's bookmark
