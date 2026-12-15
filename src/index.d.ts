@@ -46,13 +46,13 @@ export interface CourierRuntime {
   sandboxedPluginEntries?: ReadonlyArray<{ id: string }>;
   /** EmDash's Kysely database, used read-only for `_plugin_state.registry_slug` resolution. */
   db?: { selectFrom?(table: never): unknown };
-  getPluginRouteMeta(pluginId: string, path: string): { public?: boolean } | null;
+  getPluginRouteMeta(pluginId: string, path: string): { public?: boolean; methods?: ReadonlyArray<string> } | null;
   handlePluginApiRoute(
     pluginId: string,
     method: string,
     path: string,
     request: Request,
-  ): Promise<{ success: boolean; data?: unknown; error?: { code?: string } }>;
+  ): Promise<{ success: boolean; data?: unknown; error?: { code?: string; message?: string } }>;
 }
 
 export interface CourierOptions {

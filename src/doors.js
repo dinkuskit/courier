@@ -54,13 +54,23 @@ function parts(first, second) {
   return second ? { route: first, ctx: second } : { route: first, ctx: first };
 }
 
-function onlyTheCourier(route) {
-  if (route.user) throw refuse("COURIER_ONLY", "Only the store's courier may use this door.", 403);
-  const input = route.input;
+function onlyTheCourier(route, ctx) {
+  if (route?.user || ctx?.user) throw refuse("COURIER_ONLY", "Only the store's courier may use this door.", 403);
+  const input = isRecord(route) ? route.input : null;
   if (!isRecord(input) || input.courier !== COURIER_VERSION || typeof input.op !== "string") {
     throw refuse("BAD_COURIER_REQUEST", "This is not a courier request.", 400);
   }
   return input;
+}
+
+function errorMessage(error) {
+  if (error instanceof Error && typeof error.message === "string") return error.message.slice(0, 200);
+  if (error === null || error === undefined) return "Delivery failed";
+  try {
+    return String(error).slice(0, 200);
+  } catch {
+    return "Delivery failed";
+  }
 }
 
 const laneKey = (from, topic) => `${encodeURIComponent(from)}:${encodeURIComponent(topic)}`;
@@ -93,10 +103,21 @@ function laneRevision(state, key) {
 
 function nextLaneRevision(prev) {
   if (typeof prev !== "string" || prev.length === 0) return "1";
-  if (/^\d+$/.test(prev)) return String(Number(prev) + 1);
-  const match = /^(.*):(\d+)$/.exec(prev);
-  if (match) return `${match[1]}:${Number(match[2]) + 1}`;
-  return prev.length < MAX_REVISION_LENGTH - 8 ? `${prev}:1` : "1";
+  let candidate;
+  if (/^\d+$/.test(prev)) {
+    candidate = String(BigInt(prev) + 1n);
+  } else {
+    const match = /^(.*):(\d+)$/.exec(prev);
+    if (match) {
+      candidate = `${match[1]}:${BigInt(match[2]) + 1n}`;
+    } else if (prev.length + 2 <= MAX_REVISION_LENGTH) {
+      candidate = `${prev}:1`;
+    } else {
+      candidate = "1";
+    }
+  }
+  if (candidate.length <= MAX_REVISION_LENGTH && candidate !== prev) return candidate;
+  return prev === "1" ? "2" : "1";
 }
 
 function normalizeWants(list) {
@@ -143,7 +164,9 @@ function parseState(raw) {
         k !== "__proto__" &&
         isRecord(v) &&
         typeof v.from === "string" &&
+        v.from.length > 0 &&
         typeof v.topic === "string" &&
+        v.topic.length > 0 &&
         (v.after === null || typeof v.after === "string") &&
         Number.isInteger(v.failures) &&
         v.failures > 0 &&
@@ -166,7 +189,7 @@ function parseState(raw) {
 
 async function loadState(ctx, migrationWants, forceLegacyCheck) {
   const snap = await ctx.kv.getVersioned(INBOX_STATE_KEY);
-  if (snap !== null) return { state: parseState(snap.value), revision: snap.revision, migrated: false };
+  if (snap != null) return { state: parseState(snap.value), revision: snap.revision, migrated: false };
   const state = { lastVisit: null, after: {}, revisions: {}, blocked: {} };
   const legacyVisit = await ctx.kv.get(LAST_VISIT_KEY);
   if (typeof legacyVisit === "string" && !Number.isNaN(Date.parse(legacyVisit))) state.lastVisit = legacyVisit;
@@ -213,18 +236,27 @@ const door = (handler) => ({ public: false, permission: "plugins:manage", method
 export function outboxDoor(topics) {
   return door(async (first, second) => {
     const { route, ctx } = parts(first, second);
-    const input = onlyTheCourier(route);
-    if (input.op !== "since" || typeof input.topic !== "string") {
+    const input = onlyTheCourier(route, ctx);
+    if (
+      input.op !== "since" ||
+      typeof input.topic !== "string" ||
+      !input.topic ||
+      (input.after !== undefined && input.after !== null && typeof input.after !== "string")
+    ) {
       throw refuse("BAD_COURIER_REQUEST", "An outbox only answers \"since\".", 400);
     }
-    const read = Object.hasOwn(topics, input.topic) ? topics[input.topic] : undefined;
+    const read = isRecord(topics) && Object.hasOwn(topics, input.topic) ? topics[input.topic] : undefined;
     if (typeof read !== "function") throw refuse("UNKNOWN_TOPIC", "This plugin does not send that topic.", 404);
     const after = typeof input.after === "string" ? input.after : null;
     const asked = Number.isInteger(input.limit) ? input.limit : DEFAULT_ITEMS;
     const limit = Math.min(Math.max(asked, 1), MAX_ITEMS);
     const batch = (await read({ after, limit }, ctx)) ?? {};
     // Never cut a reader's answer short: its bookmark would then pass items nobody was given.
-    if (!Array.isArray(batch.items) || batch.items.length > limit) {
+    if (
+      !Array.isArray(batch.items) ||
+      batch.items.length > limit ||
+      (batch.next !== undefined && batch.next !== null && typeof batch.next !== "string")
+    ) {
       throw refuse("BAD_BATCH", `The topic's reader must answer a list of at most ${limit} items.`, 500);
     }
     const next = batch.next === undefined ? after : batch.next;
@@ -250,7 +282,7 @@ export function outboxDoor(topics) {
 export function inboxDoor({ wants, deliver }) {
   return door(async (first, second) => {
     const { route, ctx } = parts(first, second);
-    const input = onlyTheCourier(route);
+    const input = onlyTheCourier(route, ctx);
     if (input.op === "wants") {
       const now = Date.now();
       const list = normalizeWants(typeof wants === "function" ? await wants(ctx) : wants);
@@ -295,8 +327,12 @@ export function inboxDoor({ wants, deliver }) {
             }
           }
           const blocked = [];
+          const seenBlocked = new Set();
           for (const entry of Object.values(state.blocked)) {
-            if (entry.topic === want.topic && Date.parse(entry.retryAt) > now) blocked.push(entry.from);
+            if (entry.topic === want.topic && Date.parse(entry.retryAt) > now && !seenBlocked.has(entry.from)) {
+              seenBlocked.add(entry.from);
+              blocked.push(entry.from);
+            }
           }
           const item = { from: "*", topic: want.topic, after: null, limit: want.limit };
           if (hasCursors) item.cursors = cursors;
@@ -396,10 +432,11 @@ export function inboxDoor({ wants, deliver }) {
 
       let saved = 0;
       try {
-        saved = Number(await deliver({ from, topic, items }, ctx)) || 0;
+        const rawSaved = Number(await deliver({ from, topic, items }, ctx));
+        saved = Number.isFinite(rawSaved) && rawSaved > 0 ? Math.trunc(rawSaved) : 0;
       } catch (error) {
         const now = Date.now();
-        const reason = (error instanceof Error ? error.message : String(error ?? "Delivery failed")).slice(0, 200);
+        const reason = errorMessage(error);
         await commitLaneState(ctx, loaded, migrationWants, key, after, claimed, expectedRev, (state) => {
           const prev = Object.hasOwn(state.blocked, key) ? state.blocked[key] : null;
           const failures = prev && prev.after === after ? prev.failures + 1 : 1;
@@ -461,7 +498,7 @@ export function inboxDoor({ wants, deliver }) {
  */
 export async function courierStatus(ctx, now = Date.now()) {
   const raw = await ctx.kv.get(INBOX_STATE_KEY);
-  if (raw !== null) {
+  if (raw != null) {
     const state = parseState(raw);
     const blocked = Object.values(state.blocked);
     if (blocked.length > 0) return { state: "blocked", lastVisit: state.lastVisit, blocked };
