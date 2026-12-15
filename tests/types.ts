@@ -24,3 +24,7 @@ export async function status(kv: Parameters<typeof courierStatus>[0]["kv"]): Pro
 export async function run(runtime: Parameters<typeof runCourier>[0]): Promise<CourierReport> {
   return runCourier(runtime, { senders: { "dinkus-commerce": "r_gshdrqaldna3r7sn" }, from: "dinkus-commerce", topic: "order.paid" });
 }
+export const runtimeShape: Parameters<typeof runCourier>[0] = {
+  getPluginRouteMeta: () => ({ public: false, methods: ["POST"] }),
+  handlePluginApiRoute: async () => ({ success: false, error: { code: "ROUTE_ERROR", message: "PluginRouteError: COURIER_ONLY: no" } }),
+};

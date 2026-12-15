@@ -20,14 +20,15 @@ const DEFAULT_KICK_HANDOFFS = 2;
 const ABANDONED_AFTER_MS = 60_000;
 
 let flight = null;
-let share = false;
 const kicking = new Map();
 
 function logReport(report) {
   if (!report) return;
-  for (const problem of report.problems) {
-    const where = [problem.plugin, problem.route, problem.from, problem.topic].filter(Boolean).join(" ");
-    console.warn(`[courier] ${problem.code}: ${where}`);
+  if (Array.isArray(report.problems)) {
+    for (const problem of report.problems) {
+      const where = [problem.plugin, problem.route, problem.from, problem.topic].filter(Boolean).join(" ");
+      console.warn(`[courier] ${problem.code}: ${where}`);
+    }
   }
   if (report.unfinished) console.warn("[courier] more news is waiting; the next run carries it");
 }
@@ -39,19 +40,22 @@ async function executeRun(options) {
   return report;
 }
 
-function begin(options) {
+function beginFlight(options, label, clear) {
   const gate = {};
-  const promise = Promise.resolve()
+  const entry = { gate, promise: null, startedAt: Date.now(), share: true };
+  Promise.resolve().then(() => {
+    entry.share = false;
+  });
+  entry.promise = Promise.resolve()
     .then(() => executeRun(options))
     .catch((error) => {
-      console.warn("[courier] the run failed:", error instanceof Error ? error.message : String(error));
+      console.warn(`[courier] ${label} failed:`, error instanceof Error ? error.message : String(error));
       return null;
     })
     .finally(() => {
-      if (flight?.gate === gate) flight = null;
+      clear(gate);
     });
-  flight = { gate, promise, startedAt: Date.now() };
-  return promise;
+  return entry;
 }
 
 /**
@@ -63,46 +67,54 @@ function begin(options) {
  * call starts again. Never rejects.
  */
 export function courierTick(options = {}) {
+  const opts = options ?? {};
   if (flight && Date.now() - flight.startedAt >= ABANDONED_AFTER_MS) flight = null;
-  if (flight && share) return flight.promise;
+  if (flight && flight.share) return flight.promise;
   if (flight) return Promise.resolve(null);
-  share = true;
-  Promise.resolve().then(() => {
-    share = false;
+  flight = beginFlight(opts, "the run", (gate) => {
+    if (flight?.gate === gate) flight = null;
   });
-  return begin(options);
+  return flight.promise;
 }
 
 /**
  * Best-effort immediate delivery for one emitted topic (and optional sender),
  * meant for `ctx.waitUntil(courierKick({ from, topic }))` right after a write.
  * Defaults to 2 handoffs and never updates `lastVisit` or blocks `courierTick`.
+ * Uses the same single-turn sharing and 60-second abandonment rule as
+ * `courierTick` so a cancelled Worker invocation never poisons future kicks.
  * Never rejects; the 60s scheduled run remains the durability backstop.
  */
 export function courierKick(options = {}) {
-  const topic = typeof options?.topic === "string" ? options.topic.trim() : "";
-  const from = typeof options?.from === "string" ? options.from.trim() : "";
+  const opts = options ?? {};
+  const topic = typeof opts.topic === "string" ? opts.topic.trim() : "";
+  const from = typeof opts.from === "string" ? opts.from.trim() : "";
   if (!topic) return Promise.resolve(null);
   const key = `${from || "*"}\u0000${topic}`;
-  const active = kicking.get(key);
-  if (active) return active;
+  let active = kicking.get(key);
+  if (active && Date.now() - active.startedAt >= ABANDONED_AFTER_MS) {
+    kicking.delete(key);
+    active = undefined;
+  }
+  if (active && active.share) return active.promise;
+  if (active) return Promise.resolve(null);
 
-  const run = executeRun({
-    ...options,
-    ...(from ? { from } : {}),
+  const askedHandoffs = opts.limits?.handoffsPerRun;
+  const handoffsPerRun = Number.isInteger(askedHandoffs) && askedHandoffs > 0
+    ? askedHandoffs
+    : DEFAULT_KICK_HANDOFFS;
+  const runOptions = {
+    ...opts,
+    from: from || undefined,
     topic,
     kick: true,
-    limits: { handoffsPerRun: DEFAULT_KICK_HANDOFFS, ...options.limits },
-  })
-    .catch((error) => {
-      console.warn("[courier] the kick failed:", error instanceof Error ? error.message : String(error));
-      return null;
-    })
-    .finally(() => {
-      kicking.delete(key);
-    });
-  kicking.set(key, run);
-  return run;
+    limits: { ...opts.limits, handoffsPerRun },
+  };
+  const entry = beginFlight(runOptions, "the kick", (gate) => {
+    if (kicking.get(key)?.gate === gate) kicking.delete(key);
+  });
+  kicking.set(key, entry);
+  return entry.promise;
 }
 
 /**
