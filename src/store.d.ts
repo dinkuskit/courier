@@ -8,7 +8,7 @@ export interface StoreCourierOptions extends CourierOptions {
 export interface CourierKickOptions extends StoreCourierOptions {
   /** Sender plugin id / Registry slug, or `"*"` (default) for any sender of `topic`. */
   from?: string;
-  /** The topic that just produced news (for example, `"order.paid"`). */
+  /** The topic that just produced news, from a sender that gives it out at once. */
   topic: string;
 }
 

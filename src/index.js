@@ -47,6 +47,8 @@ export const DEFAULT_LIMITS = Object.freeze({
 
 const ORIGIN = "http://courier.internal";
 const MAX_REVISION_LENGTH = 128;
+/** The id EmDash derives for a Registry plugin (`REGISTRY_PLUGIN_ID_PATTERN` in emdash). It is a hash, so it does not say which plugin it is. */
+const REGISTRY_ID = /^r_[a-z2-7]{16}$/;
 const encoder = new TextEncoder();
 
 function isRecord(value) {
@@ -287,6 +289,39 @@ function resolveSender(name, outboxSet, registrySlugs, explicitSenders) {
   return { ok: true, id: [...matches][0] };
 }
 
+function unmountedSenders(outboxes, explicitSenders) {
+  return Object.entries(isRecord(explicitSenders) ? explicitSenders : {})
+    .filter(([, id]) => !outboxes.includes(id))
+    .map(([name, id]) => ({ plugin: String(id), code: "SENDER_NOT_MOUNTED", from: name }));
+}
+
+function unmappedSenders(outboxes, registrySlugs, explicitSenders) {
+  const mapped = new Set(Object.values(isRecord(explicitSenders) ? explicitSenders : {}));
+  return outboxes
+    .filter((id) => REGISTRY_ID.test(id) && !mapped.has(id) && !registrySlugs.has(id))
+    .map((id) => ({ plugin: id, code: "SENDER_UNMAPPED" }));
+}
+
+/**
+ * Checks the store's own `senders` map against what is installed. A Registry
+ * plugin mounted from the site's config has no `registry_slug` row, so only
+ * `options.senders` can say which sender its opaque id is.
+ *
+ * - `SENDER_NOT_MOUNTED`: `senders[from]` names `plugin`, which has no
+ *   installed outbox.
+ * - `SENDER_UNMAPPED`: `plugin` is an installed outbox with an opaque Registry
+ *   id that neither `senders` nor a Registry slug row names, so a receiver that
+ *   asks for it by name gets nothing.
+ *
+ * An empty list means the wiring is sound. Calls no plugin and never throws for
+ * a bad map.
+ */
+export async function checkSenders(runtime, options = {}) {
+  const { outboxes } = findDoors(runtime);
+  const registrySlugs = await readRegistrySlugs(runtime);
+  return [...unmountedSenders(outboxes, options?.senders), ...unmappedSenders(outboxes, registrySlugs, options?.senders)];
+}
+
 function peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit) {
   const topicKey = `${senderId}\u0000${topic}`;
   if (unknownTopics.has(topicKey)) return { ok: false, code: "UNKNOWN_TOPIC" };
@@ -346,14 +381,18 @@ export async function runCourier(runtime, options = {}) {
     return [name, Number.isInteger(asked) && asked > 0 ? Math.min(asked, ceiling) : ceiling];
   }));
   const { outboxes, inboxes, problems } = findDoors(runtime);
-  const report = { receivers: 0, handoffs: 0, delivered: 0, unfinished: false, problems };
+  const report = { receivers: 0, handoffs: 0, delivered: 0, unfinished: false, problems, wiring: [] };
+  const filterTopic = typeof options.topic === "string" && options.topic.length > 0 ? options.topic : null;
+  const filterFrom = typeof options.from === "string" && options.from.length > 0 && options.from !== "*" ? options.from : null;
+  const isKick = filterTopic !== null || filterFrom !== null || options.kick === true;
+
+  // A kick is one narrow delivery; the timer's run is the one that reports the store's wiring.
+  // A map that names an absent plugin is wrong whether or not a receiver is installed yet.
+  if (!isKick) report.wiring = unmountedSenders(outboxes, options.senders);
   if (inboxes.length === 0) return report;
 
   const senders = new Set(outboxes);
   const registrySlugs = outboxes.length > 0 ? await readRegistrySlugs(runtime) : new Map();
-  const filterTopic = typeof options.topic === "string" && options.topic.length > 0 ? options.topic : null;
-  const filterFrom = typeof options.from === "string" && options.from.length > 0 && options.from !== "*" ? options.from : null;
-  const isKick = filterTopic !== null || filterFrom !== null || options.kick === true;
 
   let targetSenderId = null;
   if (filterFrom !== null) {
@@ -462,6 +501,11 @@ export async function runCourier(runtime, options = {}) {
       }
     }
     if (receiverSlots.length > 0) slotsByReceiver.push(receiverSlots);
+  }
+
+  // An unmapped outbox does harm only when a receiver asked for a name nothing answers to.
+  if (!isKick && problems.some((problem) => problem.code === "SENDER_MISSING")) {
+    report.wiring.push(...unmappedSenders(outboxes, registrySlugs, options.senders));
   }
 
   // Interleave declared wants across receivers so no single receiver monopolizes the front of the queue.

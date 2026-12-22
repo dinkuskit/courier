@@ -29,7 +29,7 @@ npm install github:dinkuskit/courier#<tag>
 minute Cron Trigger (`"triggers": { "crons": ["* * * * *"] }`) calls:
 
 ```ts
-import { courierKick, courierScheduled } from "@dinkuskit/courier/store";
+import { courierScheduled } from "@dinkuskit/courier/store";
 
 export default {
   // ...your fetch handler
@@ -38,22 +38,42 @@ export default {
 ```
 
 If the Worker already has a `scheduled()` handler, call
-`courierScheduled()(controller, env, ctx)` from it. When a store route writes
-urgent news (such as `order.paid`) and wants sub-second propagation with the
-60-second timer as backstop, hand a targeted kick to `ctx.waitUntil`:
+`courierScheduled()(controller, env, ctx)` from it.
 
-```ts
-ctx.waitUntil(courierKick({ from: "dinkus-commerce", topic: "order.paid" }));
-```
+Expect order news one to two minutes after the event: Commerce gives an item
+out only once it is 60 seconds old, and the timer's next run carries it.
+`courierKick` does not shorten that. A kick right after a payment finds nothing,
+so use it only for a sender that gives its news out at once
+([docs/doors.md](docs/doors.md#targeted-post-write-kick-courierkick)).
+
+### Name the senders you mount yourself
 
 For EmDash Registry installs (whose runtime ids are opaque `r_...` hashes), the
 courier resolves a receiver's requested sender slug (such as `dinkus-commerce`)
 from EmDash's active `_plugin_state.registry_slug` rows and fails closed with
-`SENDER_AMBIGUOUS` if more than one installed outbox matches. A store running
-two installs side by side can pin one explicitly:
+`SENDER_AMBIGUOUS` if more than one installed outbox matches.
+
+A plugin mounted from the site's config (`sandboxed: [...]`) runs under the same
+kind of id but has **no `registry_slug` row**, so nothing says which sender it
+is, and receivers that ask for `dinkus-commerce` get no news: no order emails.
+Pass `senders`, using the same constant that mounts the plugin so the two cannot
+drift:
 
 ```ts
-scheduled: courierScheduled({ senders: { "dinkus-commerce": "r_gshdrqaldna3r7sn" } }),
+scheduled: courierScheduled({ senders: { "dinkus-commerce": COMMERCE_PLUGIN_ID } }),
+```
+
+A store running two installs side by side pins one the same way. When the map is
+missing or wrong, each scheduled run logs an error with the exact plugin id
+(`SENDER_UNMAPPED` or `SENDER_NOT_MOUNTED`) and returns it in the report's
+`wiring`; it never throws from `scheduled()`. To show it elsewhere, such as an
+admin notice, call `checkSenders`:
+
+```ts
+import { withEmDashRuntime } from "emdash/middleware";
+import { checkSenders } from "@dinkuskit/courier";
+
+const problems = await withEmDashRuntime((runtime) => checkSenders(runtime, { senders }));
 ```
 
 **Node.** Not yet: self-hosted stores are not supported, and the way a Node
