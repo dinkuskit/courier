@@ -822,6 +822,33 @@ describe("running in a store", () => {
     expect(started).toBe(1);
   });
 
+  test("a senders entry that names an absent plugin is reported and logged with no receiver installed", async () => {
+    const opaque = "r_gshdrqaldna3r7sn";
+    const answer = () => { throw new Error("no door should be called"); };
+    const runtime = fakeRuntime({ [`${opaque} courier/outbox`]: answer }, { sandboxed: [opaque] });
+    const senders = { shop: "missing" };
+    // The opaque outbox stays unlisted: with no receiver, nobody asked for it by name.
+    const wiring = [{ plugin: "missing", code: "SENDER_NOT_MOUNTED", from: "shop" }];
+    expect(await runCourier(runtime, { senders })).toEqual({
+      receivers: 0, handoffs: 0, delivered: 0, unfinished: false, problems: [], wiring,
+    });
+
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const withEmDashRuntime = async (run) => run(runtime);
+      expect(await courierScheduled({ senders, withEmDashRuntime })()).toMatchObject({ receivers: 0, wiring });
+      expect(logged.mock.calls).toEqual([
+        ['[courier] SENDER_NOT_MOUNTED: senders["shop"] is "missing", but no installed plugin with that id sends news'],
+      ]);
+      logged.mockClear();
+      expect(await courierKick({ topic: "order.shipped", senders, withEmDashRuntime })).toMatchObject({ wiring: [] });
+      expect(logged).not.toHaveBeenCalled();
+    } finally {
+      logged.mockRestore();
+    }
+    expect(runtime.calls).toEqual([]);
+  });
+
   test("courierKick filters to the kicked topic/sender, defaults to 2 handoffs, and never hijacks courierTick", async () => {
     const katanaStore = countedKv();
     const reviewsStore = countedKv();
