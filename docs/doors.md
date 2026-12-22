@@ -16,10 +16,12 @@ contract a plugin implements to take part.
 Use it for news that may arrive about a minute late: an order shipped, for
 Reviews; a scheduled product page published, for Commerce. When a shopper is
 waiting, or a minute late costs money, ask inline during the request instead.
-For low-latency post-write propagation (such as `order.paid` reaching an
-inventory or webhook plugin right after checkout), host store code can also
-pass `courierKick({ from, topic })` to `ctx.waitUntil(...)` with the 60-second
-timer as the guaranteed durability backstop.
+A sender may also hold its own news: Commerce gives out `order.shipped`,
+`order.paid` and `cart.left` only once an item is 60 seconds old, so expect
+those one to two minutes after the event. For a sender that gives its news out
+at once, host store code can pass `courierKick({ from, topic })` to
+`ctx.waitUntil(...)`, with the 60-second timer as the guaranteed durability
+backstop.
 
 ## The two doors
 
@@ -237,13 +239,19 @@ deliveries do not spend a handoff.
 A Cloudflare Worker's `ctx.waitUntil(...)` shares the HTTP request's **50-D1-query
 and 10 ms CPU ceiling**, so running a full sweep after checkout risks blowing
 the request's remaining budget. Host store code can instead trigger a narrow
-best-effort kick right after an urgent write:
+best-effort kick right after a write, when the sender gives that news out at
+once:
 
 ```ts
 import { courierKick } from "@dinkuskit/courier/store";
 
-ctx.waitUntil(courierKick({ from: "dinkus-commerce", topic: "order.paid" }));
+ctx.waitUntil(courierKick({ from: "my-warehouse", topic: "stock.counted" }));
 ```
+
+**Do not kick for Commerce's topics.** Commerce holds each item until it is 60
+seconds old (`SETTLED_MS` in its outbox), so that one saved a moment later under
+an earlier time is never passed by. A kick right after a payment therefore finds
+nothing; the timer carries `order.paid`.
 
 `courierKick` filters to that topic (and optional sender), defaults to at most
 2 handoffs, skips `lastVisit` writes, coalesces duplicate in-flight kicks for
@@ -280,7 +288,8 @@ asking for `from: "dinkus-commerce"`:
 1. If the store passes `options.senders` (for example,
    `courierScheduled({ senders: { "dinkus-commerce": "r_gshdrqaldna3r7sn" } })`),
    the courier calls that exact outbox id and reports `SENDER_MISSING` if it has
-   no installed outbox.
+   no installed outbox. **A plugin mounted from the site's config needs this
+   entry**: see below.
 2. Otherwise the courier matches an installed outbox whose plugin id or active
    Registry `registry_slug` equals `want.from`.
 3. If more than one installed outbox matches (for example, two publishers or a
@@ -288,6 +297,30 @@ asking for `from: "dinkus-commerce"`:
    to guess and reports `SENDER_AMBIGUOUS`.
 4. The `deliver` call still carries the receiver's requested `from` name so its
    bookmark key stays stable across installs.
+
+### Config-mounted senders (`checkSenders`)
+
+A Registry plugin mounted from the site's config (`sandboxed: [...]`) runs under
+its opaque id but has no `_plugin_state.registry_slug` row, so step 2 cannot
+match its slug. Without a `senders` entry, a receiver asking for `dinkus-commerce` is
+answered `SENDER_MISSING` and its news waits, although both plugins run and the
+receiver still sees the courier visiting.
+
+`checkSenders(runtime, { senders })` from `@dinkuskit/courier` compares the map
+with what is installed. It calls no plugin and answers a list, empty when the
+wiring is sound:
+
+| Code | Fields | Meaning |
+| --- | --- | --- |
+| `SENDER_NOT_MOUNTED` | `plugin`, `from` | `senders[from]` is `plugin`, but no installed plugin with that id has an outbox. |
+| `SENDER_UNMAPPED` | `plugin` | `plugin` is an installed outbox with an opaque Registry id that neither `senders` nor an active slug row names. |
+
+Every scheduled run (`courierScheduled`, `courierTick`) puts the same list in
+its report as `wiring` and logs each entry with `console.error`. It lists
+`SENDER_UNMAPPED` only when a receiver's sender was `SENDER_MISSING` in that
+run, because `"*"` receivers need no name. The run still delivers what it can
+and never throws. Bookmarks do not move while a sender is unmapped, so adding
+the entry delivers the waiting news. A kick does not check the wiring.
 
 ## Limits of one run
 

@@ -6,7 +6,7 @@
  */
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { installedPluginIds, runCourier } from "../src/index.js";
+import { checkSenders, installedPluginIds, runCourier } from "../src/index.js";
 import { INBOX_STATE_KEY, courierStatus, inboxDoor, outboxDoor } from "../src/doors.js";
 import { courierKick, courierScheduled, courierTick } from "../src/store.js";
 
@@ -255,6 +255,50 @@ describe("what the courier refuses to carry", () => {
       { plugin: "reviews", code: "SENDER_MISSING", from: "shop", topic: "order.shipped" },
       { plugin: "reviews", code: "SENDER_MISSING", from: "toString", topic: "t" },
     ]);
+  });
+
+  test("checkSenders accepts a plain id or an active slug row, and names an opaque outbox that has neither", async () => {
+    const [named, unnamed, inactive] = ["r_gshdrqaldna3r7sn", "r_bbbbbbbbbbbbbbbb", "r_cccccccccccccccc"];
+    const answer = () => { throw new Error("checkSenders must call no plugin"); };
+    const runtime = fakeRuntime({
+      "shop courier/outbox": answer,
+      "reviews courier/inbox": answer,
+      [`${named} courier/outbox`]: answer,
+      [`${unnamed} courier/outbox`]: answer,
+      [`${inactive} courier/outbox`]: answer,
+    }, {
+      sandboxed: [named, unnamed, inactive],
+      registryStates: [
+        { plugin_id: named, source: "registry", status: "active", registry_slug: "coupons" },
+        { plugin_id: inactive, source: "registry", status: "inactive", registry_slug: "email" },
+      ],
+    });
+    expect(await checkSenders(runtime)).toEqual([
+      { plugin: unnamed, code: "SENDER_UNMAPPED" },
+      { plugin: inactive, code: "SENDER_UNMAPPED" },
+    ]);
+    // An id with no outbox is not mounted as a sender, even when the plugin itself is installed.
+    expect(await checkSenders(runtime, { senders: { a: unnamed, b: inactive, c: "reviews", d: undefined } })).toEqual([
+      { plugin: "reviews", code: "SENDER_NOT_MOUNTED", from: "c" },
+      { plugin: "undefined", code: "SENDER_NOT_MOUNTED", from: "d" },
+    ]);
+    expect(await checkSenders(runtime, null)).toHaveLength(2);
+    expect(runtime.calls).toEqual([]);
+  });
+
+  test("a run stays quiet about an unmapped outbox that no receiver asked for by name, and a kick never reports wiring", async () => {
+    const opaque = "r_gshdrqaldna3r7sn";
+    let from = "*";
+    const runtime = fakeRuntime({
+      "reviews courier/inbox": (body) => (body.op === "wants"
+        ? { success: true, data: { courier: 1, wants: [{ from, topic: "order.shipped", after: null }] } }
+        : { success: true, data: { courier: 1, saved: body.items.length, moved: true } }),
+      [`${opaque} courier/outbox`]: () => ({ success: true, data: { courier: 1, items: [item("a")], next: "1", more: false } }),
+    }, { sandboxed: [opaque] });
+    expect(await runCourier(runtime)).toMatchObject({ delivered: 1, problems: [], wiring: [] });
+    from = "shop";
+    expect(await runCourier(runtime)).toMatchObject({ delivered: 0, wiring: [{ plugin: opaque, code: "SENDER_UNMAPPED" }] });
+    expect(await runCourier(runtime, { topic: "order.shipped", kick: true })).toMatchObject({ delivered: 0, wiring: [] });
   });
 
   test("falls back to direct plugin ids when _plugin_state.registry_slug is unavailable", async () => {
