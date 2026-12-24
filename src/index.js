@@ -50,6 +50,7 @@ const MAX_REVISION_LENGTH = 128;
 /** The id EmDash derives for a Registry plugin (`REGISTRY_PLUGIN_ID_PATTERN` in emdash). It is a hash, so it does not say which plugin it is. */
 const REGISTRY_ID = /^r_[a-z2-7]{16}$/;
 const encoder = new TextEncoder();
+const JSON_HEADERS = new Headers({ "Content-Type": "application/json" });
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -127,7 +128,7 @@ export function findDoors(runtime, ids = installedPluginIds(runtime)) {
 async function knock(runtime, pluginId, route, body) {
   const request = new Request(`${ORIGIN}/_emdash/api/plugins/${encodeURIComponent(pluginId)}/${route}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: JSON_HEADERS,
     body,
   });
   let result;
