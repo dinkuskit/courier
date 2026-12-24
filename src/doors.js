@@ -114,28 +114,29 @@ function normalizeWants(list) {
   return out;
 }
 
+/** A copy of a stored map with what `keep` answers for each entry, leaving out undefined. */
+function keepEntries(map, keep) {
+  const out = {};
+  if (isRecord(map)) {
+    for (const key of Object.keys(map)) {
+      const kept = key === "__proto__" ? undefined : keep(map[key]);
+      if (kept !== undefined) out[key] = kept;
+    }
+  }
+  return out;
+}
+
 function parseState(raw) {
   const record = isRecord(raw) ? raw : {};
-  const lastVisit = isTime(record.lastVisit) ? record.lastVisit : null;
-  const after = {};
-  if (isRecord(record.after)) {
-    for (const [k, v] of Object.entries(record.after)) {
-      if (k === "__proto__") continue;
-      const parsed = readStoredBookmark(v);
-      if (parsed.mark !== null) after[k] = storedForm(parsed.mark, parsed.sender);
-    }
-  }
-  const revisions = {};
-  if (isRecord(record.revisions)) {
-    for (const [k, v] of Object.entries(record.revisions)) {
-      if (k !== "__proto__" && isRevision(v)) revisions[k] = v;
-    }
-  }
-  const blocked = {};
-  if (isRecord(record.blocked)) {
-    for (const [k, v] of Object.entries(record.blocked)) {
+  return {
+    lastVisit: isTime(record.lastVisit) ? record.lastVisit : null,
+    after: keepEntries(record.after, (v) => {
+      const { mark, sender } = readStoredBookmark(v);
+      return mark === null ? undefined : storedForm(mark, sender);
+    }),
+    revisions: keepEntries(record.revisions, (v) => (isRevision(v) ? v : undefined)),
+    blocked: keepEntries(record.blocked, (v) => {
       if (
-        k !== "__proto__" &&
         isRecord(v) &&
         typeof v.from === "string" &&
         typeof v.topic === "string" &&
@@ -144,18 +145,11 @@ function parseState(raw) {
         v.failures > 0 &&
         isTime(v.retryAt)
       ) {
-        blocked[k] = {
-          from: v.from,
-          topic: v.topic,
-          after: v.after,
-          failures: v.failures,
-          retryAt: v.retryAt,
-          error: typeof v.error === "string" ? v.error : "",
-        };
+        const { from, topic, after, failures, retryAt, error } = v;
+        return { from, topic, after, failures, retryAt, error: typeof error === "string" ? error : "" };
       }
-    }
-  }
-  return { lastVisit, after, revisions, blocked };
+    }),
+  };
 }
 
 async function loadState(ctx, migrationWants, forceLegacyCheck) {
