@@ -97,6 +97,7 @@ export default {
       wants: [{ from: "*", topic: "order.shipped" }],
       deliver: async ({ items }, ctx) => {
         // Save each item once, skipping ids already saved; return how many were new.
+        return items.length;
       },
     }),
   },

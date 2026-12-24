@@ -28,3 +28,12 @@ export async function wiring(runtime: Parameters<typeof checkSenders>[0]): Promi
   const problems: SenderProblem[] = await checkSenders(runtime, { senders: { "dinkus-commerce": "r_gshdrqaldna3r7sn" } });
   return problems.map((problem) => (problem.code === "SENDER_NOT_MOUNTED" ? problem.from : problem.plugin));
 }
+
+export const customRuntime: Parameters<typeof runCourier>[0] = {
+  configuredPlugins: [{ id: "dinkus-commerce" }],
+  getPluginRouteMeta: () => ({ public: false, methods: ["POST"] }),
+  handlePluginApiRoute: async () => ({
+    success: false,
+    error: { code: "ROUTE_ERROR", message: "COURIER_ONLY: Only the store's courier may use this door." },
+  }),
+};
