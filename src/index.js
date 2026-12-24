@@ -224,7 +224,8 @@ function readBatch(data, limits, limit) {
     if (typeof item.at !== "string" || item.at.length > 40 || Number.isNaN(Date.parse(item.at))) return null;
     if (!isRecord(item.data)) return null;
     const clean = JSON.stringify({ id: item.id, at: item.at, data: item.data });
-    if (encoder.encode(clean).byteLength > limits.itemBytes) return null;
+    // One UTF-16 unit is at most 3 bytes of UTF-8, so a short text needs no encoding to be measured.
+    if (clean.length * 3 > limits.itemBytes && encoder.encode(clean).byteLength > limits.itemBytes) return null;
     ids.add(item.id);
     items.push(clean);
   }
