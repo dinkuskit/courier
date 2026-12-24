@@ -50,6 +50,11 @@ function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const isTime = (value) => typeof value === "string" && !Number.isNaN(Date.parse(value));
+const isRevision = (value) => typeof value === "string" && value.length > 0 && value.length <= MAX_REVISION_LENGTH;
+const stringOrNull = (value) => (typeof value === "string" ? value : null);
+const itemLimit = (asked) => (Number.isInteger(asked) ? Math.min(Math.max(asked, 1), MAX_ITEMS) : DEFAULT_ITEMS);
+
 function parts(first, second) {
   return second ? { route: first, ctx: second } : { route: first, ctx: first };
 }
@@ -74,17 +79,12 @@ function readStoredBookmark(value) {
   return { mark: null, sender: null };
 }
 
-function carriedRevision(input) {
-  if (!Object.hasOwn(input, "revision")) return undefined;
-  if (input.revision === null) return null;
-  if (typeof input.revision === "string" && input.revision.length > 0 && input.revision.length <= MAX_REVISION_LENGTH) {
-    return input.revision;
-  }
-  return undefined;
-}
+/** The bookmark as it is stored: a plain string until an outbox is recorded with it. */
+const storedForm = (mark, sender) => (sender ? { mark, sender } : mark);
 
-function claimedSender(input) {
-  return typeof input.sender === "string" && input.sender.length > 0 ? input.sender : null;
+/** The revision a delivery carries, or undefined when it names none that counts. */
+function carriedRevision(input) {
+  return Object.hasOwn(input, "revision") && (input.revision === null || isRevision(input.revision)) ? input.revision : undefined;
 }
 
 function laneRevision(state, key) {
@@ -108,8 +108,7 @@ function normalizeWants(list) {
     const key = `${want.from}\u0000${want.topic}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const limit = Number.isInteger(want.limit) ? Math.min(Math.max(want.limit, 1), MAX_ITEMS) : DEFAULT_ITEMS;
-    out.push({ from: want.from, topic: want.topic, limit });
+    out.push({ from: want.from, topic: want.topic, limit: itemLimit(want.limit) });
     if (out.length >= MAX_WANTS) break;
   }
   return out;
@@ -117,23 +116,19 @@ function normalizeWants(list) {
 
 function parseState(raw) {
   const record = isRecord(raw) ? raw : {};
-  const lastVisit = typeof record.lastVisit === "string" && !Number.isNaN(Date.parse(record.lastVisit)) ? record.lastVisit : null;
+  const lastVisit = isTime(record.lastVisit) ? record.lastVisit : null;
   const after = {};
   if (isRecord(record.after)) {
     for (const [k, v] of Object.entries(record.after)) {
       if (k === "__proto__") continue;
       const parsed = readStoredBookmark(v);
-      if (parsed.mark !== null) {
-        after[k] = parsed.sender ? { mark: parsed.mark, sender: parsed.sender } : parsed.mark;
-      }
+      if (parsed.mark !== null) after[k] = storedForm(parsed.mark, parsed.sender);
     }
   }
   const revisions = {};
   if (isRecord(record.revisions)) {
     for (const [k, v] of Object.entries(record.revisions)) {
-      if (k !== "__proto__" && typeof v === "string" && v.length > 0 && v.length <= MAX_REVISION_LENGTH) {
-        revisions[k] = v;
-      }
+      if (k !== "__proto__" && isRevision(v)) revisions[k] = v;
     }
   }
   const blocked = {};
@@ -147,8 +142,7 @@ function parseState(raw) {
         (v.after === null || typeof v.after === "string") &&
         Number.isInteger(v.failures) &&
         v.failures > 0 &&
-        typeof v.retryAt === "string" &&
-        !Number.isNaN(Date.parse(v.retryAt))
+        isTime(v.retryAt)
       ) {
         blocked[k] = {
           from: v.from,
@@ -169,7 +163,7 @@ async function loadState(ctx, migrationWants, forceLegacyCheck) {
   if (snap !== null) return { state: parseState(snap.value), revision: snap.revision, migrated: false };
   const state = { lastVisit: null, after: {}, revisions: {}, blocked: {} };
   const legacyVisit = await ctx.kv.get(LAST_VISIT_KEY);
-  if (typeof legacyVisit === "string" && !Number.isNaN(Date.parse(legacyVisit))) state.lastVisit = legacyVisit;
+  if (isTime(legacyVisit)) state.lastVisit = legacyVisit;
   if (state.lastVisit !== null || forceLegacyCheck) {
     for (const want of migrationWants) {
       if (want.from === "*") continue;
@@ -177,10 +171,8 @@ async function loadState(ctx, migrationWants, forceLegacyCheck) {
       const legacy = await ctx.kv.getVersioned(`${BOOKMARK_PREFIX}${key}`);
       const parsed = readStoredBookmark(legacy?.value);
       if (parsed.mark !== null) {
-        state.after[key] = parsed.sender ? { mark: parsed.mark, sender: parsed.sender } : parsed.mark;
-        if (typeof legacy?.revision === "string" && legacy.revision.length > 0 && legacy.revision.length <= MAX_REVISION_LENGTH) {
-          state.revisions[key] = legacy.revision;
-        }
+        state.after[key] = storedForm(parsed.mark, parsed.sender);
+        if (isRevision(legacy.revision)) state.revisions[key] = legacy.revision;
       }
     }
   }
@@ -207,6 +199,9 @@ async function commitLaneState(ctx, loaded, migrationPair, key, after, claimed, 
   return false;
 }
 
+/** An answer that saved nothing and left the bookmark where it was. */
+const unmoved = (more) => ({ courier: COURIER_VERSION, saved: 0, moved: false, ...more });
+
 const door = (handler) => ({ public: false, permission: "plugins:manage", methods: ["POST"], handler });
 
 /**
@@ -224,9 +219,8 @@ export function outboxDoor(topics) {
     }
     const read = Object.hasOwn(topics, input.topic) ? topics[input.topic] : undefined;
     if (typeof read !== "function") throw refuse("UNKNOWN_TOPIC", "This plugin does not send that topic.", 404);
-    const after = typeof input.after === "string" ? input.after : null;
-    const asked = Number.isInteger(input.limit) ? input.limit : DEFAULT_ITEMS;
-    const limit = Math.min(Math.max(asked, 1), MAX_ITEMS);
+    const after = stringOrNull(input.after);
+    const limit = itemLimit(input.limit);
     const batch = (await read({ after, limit }, ctx)) ?? {};
     // Never cut a reader's answer short: its bookmark would then pass items nobody was given.
     if (!Array.isArray(batch.items) || batch.items.length > limit) {
@@ -341,8 +335,8 @@ export function inboxDoor({ wants, deliver }) {
       ) {
         throw refuse("BAD_COURIER_REQUEST", "A delivery needs from, topic and at most 100 items.", 400);
       }
-      const after = typeof input.after === "string" ? input.after : null;
-      const next = typeof input.next === "string" ? input.next : null;
+      const after = stringOrNull(input.after);
+      const next = stringOrNull(input.next);
 
       const declared = normalizeWants(typeof wants === "function" ? await wants(ctx) : wants);
       if (!declared.some((w) => w.topic === topic && (w.from === from || w.from === "*"))) {
@@ -353,7 +347,7 @@ export function inboxDoor({ wants, deliver }) {
       const migrationWants = declared.some((w) => w.from === from && w.topic === topic)
         ? declared
         : [...declared, { from, topic, limit: DEFAULT_ITEMS }];
-      const claimed = claimedSender(input);
+      const claimed = stringOrNull(input.sender) || null;
       const carried = carriedRevision(input);
 
       // Record which outbox a pre-upgrade plain-string cursor belongs to, without moving it.
@@ -365,22 +359,22 @@ export function inboxDoor({ wants, deliver }) {
           const liveRev = laneRevision(base.state, key);
           if (expectedRev === undefined) expectedRev = liveRev;
           if (stored.mark !== after || (stored.sender !== null && stored.sender !== claimed)) {
-            return { courier: COURIER_VERSION, saved: 0, moved: false, bound: false };
+            return unmoved({ bound: false });
           }
           if (stored.sender === claimed) {
-            return { courier: COURIER_VERSION, saved: 0, moved: false, bound: true, revision: liveRev };
+            return unmoved({ bound: true, revision: liveRev });
           }
           if (liveRev !== expectedRev) {
-            return { courier: COURIER_VERSION, saved: 0, moved: false, bound: false };
+            return unmoved({ bound: false });
           }
           const newRev = nextLaneRevision(liveRev);
           base.state.after[key] = { mark: after, sender: claimed };
           base.state.revisions[key] = newRev;
           if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, base.revision, base.state)).applied) {
-            return { courier: COURIER_VERSION, saved: 0, moved: false, bound: true, revision: newRev };
+            return unmoved({ bound: true, revision: newRev });
           }
         }
-        return { courier: COURIER_VERSION, saved: 0, moved: false, bound: false };
+        return unmoved({ bound: false });
       }
 
       // Sample the lane state and revision before `deliver` awaits so a cursor
@@ -392,7 +386,7 @@ export function inboxDoor({ wants, deliver }) {
       const initialRebound = claimed !== null && initialStored.sender !== null && initialStored.sender !== claimed;
       // Check bookmark freshness and revision before running `deliver` side effects.
       if (initialRev !== expectedRev || (initialRebound ? after !== null : initialStored.mark !== after)) {
-        return { courier: COURIER_VERSION, saved: 0, moved: false };
+        return unmoved();
       }
 
       let saved = 0;
@@ -428,7 +422,7 @@ export function inboxDoor({ wants, deliver }) {
               // The lane that just moved goes last: the courier serves a wildcard's senders in this order.
               delete state.after[key];
               const sender = curRebound ? claimed : (claimed ?? curStored.sender);
-              state.after[key] = sender ? { mark: next, sender } : next;
+              state.after[key] = storedForm(next, sender);
               revision = state.revisions[key] = nextLaneRevision(curRev);
             }
             delete state.blocked[key];
@@ -461,7 +455,7 @@ export async function courierStatus(ctx, now = Date.now()) {
     };
   }
   const lastVisit = await ctx.kv.get(LAST_VISIT_KEY);
-  if (typeof lastVisit !== "string" || Number.isNaN(Date.parse(lastVisit))) {
+  if (!isTime(lastVisit)) {
     return { state: "missing", lastVisit: null, blocked: [] };
   }
   return {
