@@ -147,6 +147,17 @@ async function knock(runtime, pluginId, route, body) {
   return { ok: true, data };
 }
 
+/** A wildcard want's per-sender values, keeping only well-formed entries. */
+function readSenders(value, limits, isValid) {
+  const kept = new Map();
+  if (isRecord(value)) {
+    for (const [sender, entry] of Object.entries(value)) {
+      if (isName(sender, limits) && isValid(entry, limits)) kept.set(sender, entry);
+    }
+  }
+  return kept;
+}
+
 /** A receiver's list of wanted topics, keeping only well-formed entries. */
 function readWants(data, limits, now) {
   if (!Array.isArray(data.wants)) return null;
@@ -162,34 +173,16 @@ function readWants(data, limits, now) {
     if (seen.has(key)) continue;
     seen.add(key);
 
-    const backedOff = typeof want.retryAt === "string" && Date.parse(want.retryAt) > now;
-    const cursors = new Map();
-    if (want.from === "*" && isRecord(want.cursors)) {
-      for (const [sender, mark] of Object.entries(want.cursors)) {
-        if (isName(sender, limits) && isBookmark(mark, limits)) cursors.set(sender, mark);
-      }
-    }
-    const revisions = new Map();
-    const hasRevisions = want.from === "*" && isRecord(want.revisions);
-    if (hasRevisions) {
-      for (const [sender, rev] of Object.entries(want.revisions)) {
-        if (isName(sender, limits) && isRevision(rev)) revisions.set(sender, rev);
-      }
-    }
-    const blocked = new Set();
-    if (want.from === "*" && Array.isArray(want.blocked)) {
-      for (const sender of want.blocked) {
-        if (isName(sender, limits)) blocked.add(sender);
-      }
-    }
-    const entry = { from: want.from, topic: want.topic, after, limit, backedOff, cursors, revisions, hasRevisions, blocked };
-    if (want.from !== "*") {
-      if (Object.hasOwn(want, "sender")) {
-        entry.sender = typeof want.sender === "string" && isName(want.sender, limits) ? want.sender : null;
-      }
-      if (Object.hasOwn(want, "revision") && isRevision(want.revision)) {
-        entry.revision = want.revision;
-      }
+    const entry = { from: want.from, topic: want.topic, after, limit };
+    if (want.from === "*") {
+      entry.cursors = readSenders(want.cursors, limits, isBookmark);
+      // Undefined when the receiver keeps no revisions, so its deliveries carry none.
+      entry.revisions = isRecord(want.revisions) ? readSenders(want.revisions, limits, isRevision) : undefined;
+      entry.blocked = new Set(Array.isArray(want.blocked) ? want.blocked.filter((sender) => isName(sender, limits)) : []);
+    } else {
+      entry.backedOff = typeof want.retryAt === "string" && Date.parse(want.retryAt) > now;
+      if (Object.hasOwn(want, "sender")) entry.sender = isName(want.sender, limits) ? want.sender : null;
+      if (Object.hasOwn(want, "revision") && isRevision(want.revision)) entry.revision = want.revision;
     }
     wants.push(entry);
   }
@@ -434,12 +427,10 @@ export async function runCourier(runtime, options = {}) {
     const receiverSlots = [];
 
     // Resolve explicit sender names first so a sibling wildcard want on the same topic skips them.
-    const resolvedExplicit = new Map();
     for (const want of receiverWants) {
       if (want.from === "*") continue;
-      const resolved = resolveSender(want.from, senders, names, options.senders);
-      resolvedExplicit.set(want, resolved);
-      if (resolved.ok) explicitPairs.add(`${resolved.id}\u0000${want.topic}`);
+      want.resolved = resolveSender(want.from, senders, names, options.senders);
+      if (want.resolved.ok) explicitPairs.add(`${want.resolved.id}\u0000${want.topic}`);
     }
 
     for (const want of receiverWants) {
@@ -462,9 +453,7 @@ export async function runCourier(runtime, options = {}) {
           senderId,
           deliverFrom: senderId,
           after: want.cursors.has(senderId) ? want.cursors.get(senderId) : want.after,
-          revision: want.hasRevisions
-            ? (want.revisions.has(senderId) ? want.revisions.get(senderId) : null)
-            : undefined,
+          revision: want.revisions && (want.revisions.get(senderId) ?? null),
           needsAdoption: false,
           barePages: 0,
           wildcard: true,
@@ -473,7 +462,7 @@ export async function runCourier(runtime, options = {}) {
           receiverSlots.push({ receiver, topic: want.topic, limit: want.limit, senders: slotSenders });
         }
       } else {
-        const resolved = resolvedExplicit.get(want);
+        const { resolved, revision } = want;
         if (!resolved.ok) {
           if (targetSenderId === null || want.from === filterFrom) {
             problems.push({ plugin: receiver, code: resolved.code, from: want.from, topic: want.topic });
@@ -483,7 +472,6 @@ export async function runCourier(runtime, options = {}) {
         if (targetSenderId !== null && resolved.id !== targetSenderId) continue;
         if (want.backedOff) continue;
         let after = want.after;
-        const revision = Object.hasOwn(want, "revision") ? want.revision : undefined;
         let needsAdoption = false;
         if (typeof want.sender === "string" && want.sender !== resolved.id) {
           // This cursor was saved for a different outbox. The new one starts from the beginning.
