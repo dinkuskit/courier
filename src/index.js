@@ -260,6 +260,19 @@ async function readRegistrySlugs(runtime) {
 }
 
 /**
+ * Every name an installed outbox answers to: its plugin id and its active
+ * Registry slug. A name shared by more than one outbox maps to null.
+ */
+function nameSenders(outboxSet, registrySlugs) {
+  const names = new Map();
+  for (const id of outboxSet) names.set(id, id);
+  for (const [id, slug] of registrySlugs) {
+    if (outboxSet.has(id)) names.set(slug, names.has(slug) && names.get(slug) !== id ? null : id);
+  }
+  return names;
+}
+
+/**
  * Resolves a receiver's requested sender name (`want.from`) to one installed
  * outbox plugin id.
  *
@@ -270,21 +283,16 @@ async function readRegistrySlugs(runtime) {
  * 3. Fails closed as `SENDER_AMBIGUOUS` when more than one installed outbox
  *    matches `name`.
  */
-function resolveSender(name, outboxSet, registrySlugs, explicitSenders) {
+function resolveSender(name, outboxSet, names, explicitSenders) {
   if (isRecord(explicitSenders) && Object.hasOwn(explicitSenders, name)) {
     const pinned = explicitSenders[name];
     return typeof pinned === "string" && pinned.length > 0 && outboxSet.has(pinned)
       ? { ok: true, id: pinned }
       : { ok: false, code: "SENDER_MISSING" };
   }
-  const matches = new Set();
-  if (outboxSet.has(name)) matches.add(name);
-  for (const [pluginId, slug] of registrySlugs) {
-    if (slug === name && outboxSet.has(pluginId)) matches.add(pluginId);
-  }
-  if (matches.size === 0) return { ok: false, code: "SENDER_MISSING" };
-  if (matches.size > 1) return { ok: false, code: "SENDER_AMBIGUOUS" };
-  return { ok: true, id: [...matches][0] };
+  const id = names.get(name);
+  if (id) return { ok: true, id };
+  return { ok: false, code: id === null ? "SENDER_AMBIGUOUS" : "SENDER_MISSING" };
 }
 
 function unmountedSenders(outboxes, explicitSenders) {
@@ -391,10 +399,11 @@ export async function runCourier(runtime, options = {}) {
 
   const senders = new Set(outboxes);
   const registrySlugs = outboxes.length > 0 ? await readRegistrySlugs(runtime) : new Map();
+  const names = nameSenders(senders, registrySlugs);
 
   let targetSenderId = null;
   if (filterFrom !== null) {
-    const target = resolveSender(filterFrom, senders, registrySlugs, options.senders);
+    const target = resolveSender(filterFrom, senders, names, options.senders);
     if (!target.ok) {
       problems.push({ plugin: filterFrom, code: target.code, ...(filterTopic ? { topic: filterTopic } : {}) });
       return report;
@@ -428,7 +437,7 @@ export async function runCourier(runtime, options = {}) {
     const resolvedExplicit = new Map();
     for (const want of receiverWants) {
       if (want.from === "*") continue;
-      const resolved = resolveSender(want.from, senders, registrySlugs, options.senders);
+      const resolved = resolveSender(want.from, senders, names, options.senders);
       resolvedExplicit.set(want, resolved);
       if (resolved.ok) explicitPairs.add(`${resolved.id}\u0000${want.topic}`);
     }
