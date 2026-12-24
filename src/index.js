@@ -517,15 +517,10 @@ export async function runCourier(runtime, options = {}) {
 
   // Interleave declared wants across receivers so no single receiver monopolizes the front of the queue.
   const queue = [];
-  for (let depth = 0; ; depth += 1) {
-    let added = false;
-    for (const receiverSlots of slotsByReceiver) {
-      if (depth < receiverSlots.length) {
-        queue.push(receiverSlots[depth]);
-        added = true;
-      }
+  for (let depth = 0; slotsByReceiver.some((slots) => depth < slots.length); depth += 1) {
+    for (const slots of slotsByReceiver) {
+      if (depth < slots.length) queue.push(slots[depth]);
     }
-    if (!added) break;
   }
 
   let budget = limits.handoffsPerRun;
@@ -535,7 +530,7 @@ export async function runCourier(runtime, options = {}) {
   for (let index = 0; index < queue.length; index += 1) {
     const slot = queue[index];
     while (slot.senders.length > 0) {
-      const sub = slot.senders[0];
+      const sub = slot.senders.shift();
       // Only a nonempty accepted handoff spends the budget; if budget is 0, still clear already-cached empty senders in memory.
       if (budget <= 0) {
         const cached = sub.needsAdoption
@@ -546,7 +541,6 @@ export async function runCourier(runtime, options = {}) {
           ((cached.ok && cached.batch.items.length === 0 && (cached.batch.next === null || cached.batch.next === sub.after)) ||
             (!cached.ok && sub.wildcard && cached.code === "UNKNOWN_TOPIC"))
         ) {
-          slot.senders.shift();
           continue;
         }
         report.unfinished = true;
@@ -563,12 +557,10 @@ export async function runCourier(runtime, options = {}) {
         );
         if (!stamp.ok) {
           problems.push({ plugin: slot.receiver, code: stamp.code, route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
-          slot.senders.shift();
           continue;
         }
-        if (stamp.data?.bound !== true) {
+        if (stamp.data.bound !== true) {
           report.unfinished = true;
-          slot.senders.shift();
           continue;
         }
         if (isRevision(stamp.data.revision)) sub.revision = stamp.data.revision;
@@ -588,7 +580,6 @@ export async function runCourier(runtime, options = {}) {
         if (!(sub.wildcard && polled.code === "UNKNOWN_TOPIC")) {
           problems.push({ plugin: sub.senderId, code: polled.code, route: OUTBOX_ROUTE, topic: slot.topic });
         }
-        slot.senders.shift();
         continue;
       }
       const { batch } = polled;
@@ -598,17 +589,14 @@ export async function runCourier(runtime, options = {}) {
           report.unfinished = true;
           problems.push({ plugin: sub.senderId, code: "STALLED", route: OUTBOX_ROUTE, topic: slot.topic });
         }
-        slot.senders.shift();
         continue;
       }
       if (batch.items.length === 0 && sub.barePages >= limits.handoffsPerRun) {
         report.unfinished = true;
-        slot.senders.shift();
         continue;
       }
 
       const stalled = batch.items.length > 0 && batch.more === true && !advanced;
-      slot.senders.shift();
       const given = await knock(
         runtime,
         slot.receiver,
@@ -618,20 +606,14 @@ export async function runCourier(runtime, options = {}) {
       if (!given.ok) {
         problems.push({ plugin: slot.receiver, code: given.code, route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
       } else {
-        const rejected = given.data?.moved === false;
-        const saved = Number.isInteger(given.data?.saved) && given.data.saved > 0
-          ? Math.min(given.data.saved, batch.items.length)
-          : 0;
-        if (batch.items.length > 0) {
-          if (!rejected) {
-            budget -= 1;
-            report.handoffs += 1;
-            report.delivered += batch.items.length;
-          } else if (saved > 0) {
-            budget -= 1;
-            report.handoffs += 1;
-            report.delivered += saved;
-          }
+        const rejected = given.data.moved === false;
+        let carried = batch.items.length;
+        // A refused cursor counts only the items the receiver says it saved.
+        if (rejected) carried = Number.isInteger(given.data.saved) ? Math.min(given.data.saved, carried) : 0;
+        if (carried > 0) {
+          budget -= 1;
+          report.handoffs += 1;
+          report.delivered += carried;
         }
         if (stalled) {
           report.unfinished = true;
@@ -642,11 +624,8 @@ export async function runCourier(runtime, options = {}) {
         } else {
           if (batch.items.length === 0) sub.barePages += 1;
           sub.after = batch.next;
-          if (isRevision(given.data.revision)) sub.revision = given.data.revision;
-          else sub.revision = undefined;
-          if (batch.more && batch.next !== null) {
-            slot.senders.push(sub);
-          }
+          sub.revision = isRevision(given.data.revision) ? given.data.revision : undefined;
+          if (batch.more) slot.senders.push(sub);
         }
       }
       // Yield after one handoff on this `(receiver, want)` slot so later subscriptions get their turn.
