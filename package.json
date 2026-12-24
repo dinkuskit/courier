@@ -1,6 +1,6 @@
 {
   "name": "@dinkuskit/courier",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Carries news between the plugins installed in one EmDash store",
   "type": "module",
   "license": "MIT",
