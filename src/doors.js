@@ -187,6 +187,10 @@ async function loadState(ctx, migrationWants, forceLegacyCheck) {
   return { state, revision: null, migrated: true };
 }
 
+/**
+ * Applies one lane's change with compare-and-set. `loadState` answers a state
+ * no one else holds, so `apply` edits it in place; a lost attempt reloads.
+ */
 async function commitLaneState(ctx, loaded, migrationPair, key, after, claimed, expectedRev, apply) {
   for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
     const base = attempt === 0 ? loaded : await loadState(ctx, migrationPair, true);
@@ -195,7 +199,8 @@ async function commitLaneState(ctx, loaded, migrationPair, key, after, claimed, 
     const curRebound = claimed !== null && curStored.sender !== null && curStored.sender !== claimed;
     if (curRev !== expectedRev) return false;
     if (curRebound ? after !== null : curStored.mark !== after) return false;
-    if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, base.revision, apply(base.state, curStored, curRev, curRebound))).applied) {
+    apply(base.state, curStored, curRev, curRebound);
+    if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, base.revision, base.state)).applied) {
       return true;
     }
   }
@@ -369,13 +374,9 @@ export function inboxDoor({ wants, deliver }) {
             return { courier: COURIER_VERSION, saved: 0, moved: false, bound: false };
           }
           const newRev = nextLaneRevision(liveRev);
-          const nextState = {
-            lastVisit: base.state.lastVisit,
-            after: { ...base.state.after, [key]: { mark: after, sender: claimed } },
-            revisions: { ...base.state.revisions, [key]: newRev },
-            blocked: { ...base.state.blocked },
-          };
-          if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, base.revision, nextState)).applied) {
+          base.state.after[key] = { mark: after, sender: claimed };
+          base.state.revisions[key] = newRev;
+          if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, base.revision, base.state)).applied) {
             return { courier: COURIER_VERSION, saved: 0, moved: false, bound: true, revision: newRev };
           }
         }
@@ -404,15 +405,7 @@ export function inboxDoor({ wants, deliver }) {
           const prev = Object.hasOwn(state.blocked, key) ? state.blocked[key] : null;
           const failures = prev && prev.after === after ? prev.failures + 1 : 1;
           const delay = BACKOFF_MS[Math.min(failures - 1, BACKOFF_MS.length - 1)];
-          return {
-            lastVisit: state.lastVisit,
-            after: { ...state.after },
-            revisions: { ...state.revisions },
-            blocked: {
-              ...state.blocked,
-              [key]: { from, topic, after, failures, retryAt: new Date(now + delay).toISOString(), error: reason },
-            },
-          };
+          state.blocked[key] = { from, topic, after, failures, retryAt: new Date(now + delay).toISOString(), error: reason };
         });
         throw refuse("DELIVERY_FAILED", reason || "The inbox failed to save the batch.", 500);
       }
@@ -431,19 +424,14 @@ export function inboxDoor({ wants, deliver }) {
           claimed,
           expectedRev,
           (state, curStored, curRev, curRebound) => {
-            const nextAfter = { ...state.after };
-            const nextRevisions = { ...state.revisions };
             if (shouldMove) {
-              delete nextAfter[key];
+              // The lane that just moved goes last: the courier serves a wildcard's senders in this order.
+              delete state.after[key];
               const sender = curRebound ? claimed : (claimed ?? curStored.sender);
-              nextAfter[key] = sender ? { mark: next, sender } : next;
-              const newRev = nextLaneRevision(curRev);
-              nextRevisions[key] = newRev;
-              revision = newRev;
+              state.after[key] = sender ? { mark: next, sender } : next;
+              revision = state.revisions[key] = nextLaneRevision(curRev);
             }
-            const nextBlocked = { ...state.blocked };
-            delete nextBlocked[key];
-            return { lastVisit: state.lastVisit, after: nextAfter, revisions: nextRevisions, blocked: nextBlocked };
+            delete state.blocked[key];
           },
         );
         moved = shouldMove && applied;
