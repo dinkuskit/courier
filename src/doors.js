@@ -174,23 +174,13 @@ async function loadState(ctx, migrationWants, forceLegacyCheck) {
 }
 
 /**
- * Applies one lane's change with compare-and-set. `loadState` answers a state
- * no one else holds, so `apply` edits it in place; a lost attempt reloads.
+ * One lane as a delivery finds it. `here` says the lane still stands at the
+ * delivery's bookmark; a lane saved for another outbox starts over, at null.
  */
-async function commitLaneState(ctx, loaded, migrationPair, key, after, claimed, expectedRev, apply) {
-  for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
-    const base = attempt === 0 ? loaded : await loadState(ctx, migrationPair, true);
-    const curStored = readStoredBookmark(base.state.after[key]);
-    const curRev = laneRevision(base.state, key);
-    const curRebound = claimed !== null && curStored.sender !== null && curStored.sender !== claimed;
-    if (curRev !== expectedRev) return false;
-    if (curRebound ? after !== null : curStored.mark !== after) return false;
-    apply(base.state, curStored, curRev, curRebound);
-    if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, base.revision, base.state)).applied) {
-      return true;
-    }
-  }
-  return false;
+function readLane(state, key, after, claimed) {
+  const { mark, sender } = readStoredBookmark(state.after[key]);
+  const rebound = claimed !== null && sender !== null && sender !== claimed;
+  return { here: (rebound ? null : mark) === after, sender: claimed ?? sender, revision: laneRevision(state, key) };
 }
 
 /** An answer that saved nothing and left the bookmark where it was. */
@@ -372,14 +362,23 @@ export function inboxDoor({ wants, deliver }) {
       // Sample the lane state and revision before `deliver` awaits so a cursor
       // that changes and changes back while `deliver` runs cannot be overwritten.
       const loaded = await loadState(ctx, migrationWants, true);
-      const initialStored = readStoredBookmark(loaded.state.after[key]);
-      const initialRev = laneRevision(loaded.state, key);
-      const expectedRev = carried !== undefined ? carried : initialRev;
-      const initialRebound = claimed !== null && initialStored.sender !== null && initialStored.sender !== claimed;
+      const initial = readLane(loaded.state, key, after, claimed);
+      const expectedRev = carried === undefined ? initial.revision : carried;
       // Check bookmark freshness and revision before running `deliver` side effects.
-      if (initialRev !== expectedRev || (initialRebound ? after !== null : initialStored.mark !== after)) {
-        return unmoved();
-      }
+      if (initial.revision !== expectedRev || !initial.here) return unmoved();
+
+      // Applies this lane's change with compare-and-set. `loadState` answers a state no one else
+      // holds, so `apply` edits it in place; a lost attempt reloads and checks the lane again.
+      const commit = async (apply) => {
+        for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+          const base = attempt === 0 ? loaded : await loadState(ctx, migrationWants, true);
+          const lane = readLane(base.state, key, after, claimed);
+          if (lane.revision !== expectedRev || !lane.here) return false;
+          apply(base.state, lane);
+          if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, base.revision, base.state)).applied) return true;
+        }
+        return false;
+      };
 
       let saved = 0;
       try {
@@ -387,7 +386,7 @@ export function inboxDoor({ wants, deliver }) {
       } catch (error) {
         const now = Date.now();
         const reason = (error instanceof Error ? error.message : String(error ?? "Delivery failed")).slice(0, 200);
-        await commitLaneState(ctx, loaded, migrationWants, key, after, claimed, expectedRev, (state) => {
+        await commit((state) => {
           const prev = Object.hasOwn(state.blocked, key) ? state.blocked[key] : null;
           const failures = prev && prev.after === after ? prev.failures + 1 : 1;
           const delay = BACKOFF_MS[Math.min(failures - 1, BACKOFF_MS.length - 1)];
@@ -401,25 +400,15 @@ export function inboxDoor({ wants, deliver }) {
       let moved = false;
       let revision;
       if (shouldMove || hadBlocked || loaded.migrated) {
-        const applied = await commitLaneState(
-          ctx,
-          loaded,
-          migrationWants,
-          key,
-          after,
-          claimed,
-          expectedRev,
-          (state, curStored, curRev, curRebound) => {
-            if (shouldMove) {
-              // The lane that just moved goes last: the courier serves a wildcard's senders in this order.
-              delete state.after[key];
-              const sender = curRebound ? claimed : (claimed ?? curStored.sender);
-              state.after[key] = storedForm(next, sender);
-              revision = state.revisions[key] = nextLaneRevision(curRev);
-            }
-            delete state.blocked[key];
-          },
-        );
+        const applied = await commit((state, lane) => {
+          if (shouldMove) {
+            // The lane that just moved goes last: the courier serves a wildcard's senders in this order.
+            delete state.after[key];
+            state.after[key] = storedForm(next, lane.sender);
+            revision = state.revisions[key] = nextLaneRevision(lane.revision);
+          }
+          delete state.blocked[key];
+        });
         moved = shouldMove && applied;
         if (!moved) revision = undefined;
       }
