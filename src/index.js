@@ -123,12 +123,12 @@ export function findDoors(runtime, ids = installedPluginIds(runtime)) {
   return { outboxes, inboxes, problems };
 }
 
-/** Calls one door as the store, with no person attached. */
+/** Calls one door as the store, with no person attached. `body` is the request's JSON text. */
 async function knock(runtime, pluginId, route, body) {
   const request = new Request(`${ORIGIN}/_emdash/api/plugins/${encodeURIComponent(pluginId)}/${route}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body,
   });
   let result;
   try {
@@ -196,24 +196,21 @@ function readWants(data, limits, now) {
   return wants;
 }
 
-function handoffBody(from, topic, senderId, after, next, items, revision) {
-  const body = {
-    courier: COURIER_VERSION,
-    op: "deliver",
-    from,
-    topic,
-    items,
-    after,
-    next,
-    sender: senderId,
-  };
-  if (revision !== undefined) body.revision = revision;
-  return body;
+/**
+ * A delivery's JSON text. `items` are the JSON texts `readBatch` measured, so
+ * an item is serialized once however many receivers it goes to. An undefined
+ * `revision` is left out.
+ */
+function handoffBody(from, topic, sender, after, next, items, revision) {
+  const head = JSON.stringify({ courier: COURIER_VERSION, op: "deliver", from, topic });
+  const tail = JSON.stringify({ after, next, sender, revision });
+  return `${head.slice(0, -1)},"items":[${items.join()}],${tail.slice(1)}`;
 }
 
 /**
  * A sender's batch, or null when any part of it is out of shape. A bad batch is
- * never delivered, so the receiver's bookmark stays where it was.
+ * never delivered, so the receiver's bookmark stays where it was. Each item
+ * comes back as its JSON text.
  */
 function readBatch(data, limits, limit) {
   if (!Array.isArray(data.items) || data.items.length > limit) return null;
@@ -226,8 +223,8 @@ function readBatch(data, limits, limit) {
     if (ids.has(item.id)) return null;
     if (typeof item.at !== "string" || item.at.length > 40 || Number.isNaN(Date.parse(item.at))) return null;
     if (!isRecord(item.data)) return null;
-    const clean = { id: item.id, at: item.at, data: item.data };
-    if (encoder.encode(JSON.stringify(clean)).byteLength > limits.itemBytes) return null;
+    const clean = JSON.stringify({ id: item.id, at: item.at, data: item.data });
+    if (encoder.encode(clean).byteLength > limits.itemBytes) return null;
     ids.add(item.id);
     items.push(clean);
   }
@@ -349,13 +346,13 @@ async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic
   const streamKey = `${topicKey}\u0000${after === null ? "\u0001null" : after}`;
   const entries = cache.get(streamKey);
 
-  const sent = await knock(runtime, senderId, OUTBOX_ROUTE, {
+  const sent = await knock(runtime, senderId, OUTBOX_ROUTE, JSON.stringify({
     courier: COURIER_VERSION,
     op: "since",
     topic,
     after,
     limit,
-  });
+  }));
   let outcome;
   if (!sent.ok) {
     if (sent.code === "UNKNOWN_TOPIC") unknownTopics.add(topicKey);
@@ -406,7 +403,7 @@ export async function runCourier(runtime, options = {}) {
 
   const now = Date.now();
   const slotsByReceiver = [];
-  const wantsBody = isKick ? { courier: COURIER_VERSION, op: "wants", kick: true } : { courier: COURIER_VERSION, op: "wants" };
+  const wantsBody = JSON.stringify({ courier: COURIER_VERSION, op: "wants", kick: isKick || undefined });
 
   for (const receiver of inboxes) {
     const asked = await knock(runtime, receiver, INBOX_ROUTE, wantsBody);
