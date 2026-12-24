@@ -3,6 +3,7 @@ dist/
 .tmp/
 .emdash-release/
 .artifacts/
+runs/
 .cursor/skills/
 .env
 .env.*
