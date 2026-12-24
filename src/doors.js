@@ -275,22 +275,20 @@ export function inboxDoor({ wants, deliver }) {
           let hasRevisions = false;
           for (const [k, v] of Object.entries(state.after)) {
             const sep = k.indexOf(":");
-            if (sep <= 0 || k.slice(sep) !== suffix) continue;
+            if (sep <= 0 || sep !== k.length - suffix.length || !k.endsWith(suffix)) continue;
+            let sender = k.slice(0, sep);
             try {
-              const sender = decodeURIComponent(k.slice(0, sep));
-              if (sender && sender !== "__proto__") {
-                const stored = readStoredBookmark(v);
-                if (stored.mark !== null) {
-                  cursors[sender] = stored.mark;
-                  hasCursors = true;
-                  if (Object.hasOwn(state.revisions, k)) {
-                    revisions[sender] = state.revisions[k];
-                    hasRevisions = true;
-                  }
-                }
-              }
+              if (sender.includes("%")) sender = decodeURIComponent(sender);
             } catch {
               // Ignore a malformed manual KV key rather than failing `wants`.
+              continue;
+            }
+            if (sender === "__proto__") continue;
+            cursors[sender] = typeof v === "string" ? v : v.mark;
+            hasCursors = true;
+            if (Object.hasOwn(state.revisions, k)) {
+              revisions[sender] = state.revisions[k];
+              hasRevisions = true;
             }
           }
           const blocked = [];
