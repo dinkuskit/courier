@@ -50,6 +50,7 @@ const MAX_REVISION_LENGTH = 128;
 /** The id EmDash derives for a Registry plugin (`REGISTRY_PLUGIN_ID_PATTERN` in emdash). It is a hash, so it does not say which plugin it is. */
 const REGISTRY_ID = /^r_[a-z2-7]{16}$/;
 const encoder = new TextEncoder();
+const JSON_HEADERS = new Headers({ "Content-Type": "application/json" });
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -123,12 +124,12 @@ export function findDoors(runtime, ids = installedPluginIds(runtime)) {
   return { outboxes, inboxes, problems };
 }
 
-/** Calls one door as the store, with no person attached. */
+/** Calls one door as the store, with no person attached. `body` is the request's JSON text. */
 async function knock(runtime, pluginId, route, body) {
   const request = new Request(`${ORIGIN}/_emdash/api/plugins/${encodeURIComponent(pluginId)}/${route}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    headers: JSON_HEADERS,
+    body,
   });
   let result;
   try {
@@ -147,6 +148,17 @@ async function knock(runtime, pluginId, route, body) {
   return { ok: true, data };
 }
 
+/** A wildcard want's per-sender values, keeping only well-formed entries. */
+function readSenders(value, limits, isValid) {
+  const kept = new Map();
+  if (isRecord(value)) {
+    for (const [sender, entry] of Object.entries(value)) {
+      if (isName(sender, limits) && isValid(entry, limits)) kept.set(sender, entry);
+    }
+  }
+  return kept;
+}
+
 /** A receiver's list of wanted topics, keeping only well-formed entries. */
 function readWants(data, limits, now) {
   if (!Array.isArray(data.wants)) return null;
@@ -162,58 +174,37 @@ function readWants(data, limits, now) {
     if (seen.has(key)) continue;
     seen.add(key);
 
-    const backedOff = typeof want.retryAt === "string" && Date.parse(want.retryAt) > now;
-    const cursors = new Map();
-    if (want.from === "*" && isRecord(want.cursors)) {
-      for (const [sender, mark] of Object.entries(want.cursors)) {
-        if (isName(sender, limits) && isBookmark(mark, limits)) cursors.set(sender, mark);
-      }
-    }
-    const revisions = new Map();
-    const hasRevisions = want.from === "*" && isRecord(want.revisions);
-    if (hasRevisions) {
-      for (const [sender, rev] of Object.entries(want.revisions)) {
-        if (isName(sender, limits) && isRevision(rev)) revisions.set(sender, rev);
-      }
-    }
-    const blocked = new Set();
-    if (want.from === "*" && Array.isArray(want.blocked)) {
-      for (const sender of want.blocked) {
-        if (isName(sender, limits)) blocked.add(sender);
-      }
-    }
-    const entry = { from: want.from, topic: want.topic, after, limit, backedOff, cursors, revisions, hasRevisions, blocked };
-    if (want.from !== "*") {
-      if (Object.hasOwn(want, "sender")) {
-        entry.sender = typeof want.sender === "string" && isName(want.sender, limits) ? want.sender : null;
-      }
-      if (Object.hasOwn(want, "revision") && isRevision(want.revision)) {
-        entry.revision = want.revision;
-      }
+    const entry = { from: want.from, topic: want.topic, after, limit };
+    if (want.from === "*") {
+      entry.cursors = readSenders(want.cursors, limits, isBookmark);
+      // Undefined when the receiver keeps no revisions, so its deliveries carry none.
+      entry.revisions = isRecord(want.revisions) ? readSenders(want.revisions, limits, isRevision) : undefined;
+      entry.blocked = new Set(Array.isArray(want.blocked) ? want.blocked.filter((sender) => isName(sender, limits)) : []);
+    } else {
+      entry.backedOff = typeof want.retryAt === "string" && Date.parse(want.retryAt) > now;
+      if (Object.hasOwn(want, "sender")) entry.sender = isName(want.sender, limits) ? want.sender : null;
+      if (Object.hasOwn(want, "revision") && isRevision(want.revision)) entry.revision = want.revision;
     }
     wants.push(entry);
   }
   return wants;
 }
 
-function handoffBody(from, topic, senderId, after, next, items, revision) {
-  const body = {
-    courier: COURIER_VERSION,
-    op: "deliver",
-    from,
-    topic,
-    items,
-    after,
-    next,
-    sender: senderId,
-  };
-  if (revision !== undefined) body.revision = revision;
-  return body;
+/**
+ * A delivery's JSON text. `items` are the JSON texts `readBatch` measured, so
+ * an item is serialized once however many receivers it goes to. An undefined
+ * `revision` is left out.
+ */
+function handoffBody(from, topic, sender, after, next, items, revision) {
+  const head = JSON.stringify({ courier: COURIER_VERSION, op: "deliver", from, topic });
+  const tail = JSON.stringify({ after, next, sender, revision });
+  return `${head.slice(0, -1)},"items":[${items.join()}],${tail.slice(1)}`;
 }
 
 /**
  * A sender's batch, or null when any part of it is out of shape. A bad batch is
- * never delivered, so the receiver's bookmark stays where it was.
+ * never delivered, so the receiver's bookmark stays where it was. Each item
+ * comes back as its JSON text.
  */
 function readBatch(data, limits, limit) {
   if (!Array.isArray(data.items) || data.items.length > limit) return null;
@@ -226,8 +217,9 @@ function readBatch(data, limits, limit) {
     if (ids.has(item.id)) return null;
     if (typeof item.at !== "string" || item.at.length > 40 || Number.isNaN(Date.parse(item.at))) return null;
     if (!isRecord(item.data)) return null;
-    const clean = { id: item.id, at: item.at, data: item.data };
-    if (encoder.encode(JSON.stringify(clean)).byteLength > limits.itemBytes) return null;
+    const clean = JSON.stringify({ id: item.id, at: item.at, data: item.data });
+    // One UTF-16 unit is at most 3 bytes of UTF-8, so a short text needs no encoding to be measured.
+    if (clean.length * 3 > limits.itemBytes && encoder.encode(clean).byteLength > limits.itemBytes) return null;
     ids.add(item.id);
     items.push(clean);
   }
@@ -262,6 +254,19 @@ async function readRegistrySlugs(runtime) {
 }
 
 /**
+ * Every name an installed outbox answers to: its plugin id and its active
+ * Registry slug. A name shared by more than one outbox maps to null.
+ */
+function nameSenders(outboxSet, registrySlugs) {
+  const names = new Map();
+  for (const id of outboxSet) names.set(id, id);
+  for (const [id, slug] of registrySlugs) {
+    if (outboxSet.has(id)) names.set(slug, names.has(slug) && names.get(slug) !== id ? null : id);
+  }
+  return names;
+}
+
+/**
  * Resolves a receiver's requested sender name (`want.from`) to one installed
  * outbox plugin id.
  *
@@ -272,21 +277,16 @@ async function readRegistrySlugs(runtime) {
  * 3. Fails closed as `SENDER_AMBIGUOUS` when more than one installed outbox
  *    matches `name`.
  */
-function resolveSender(name, outboxSet, registrySlugs, explicitSenders) {
+function resolveSender(name, outboxSet, names, explicitSenders) {
   if (isRecord(explicitSenders) && Object.hasOwn(explicitSenders, name)) {
     const pinned = explicitSenders[name];
     return typeof pinned === "string" && pinned.length > 0 && outboxSet.has(pinned)
       ? { ok: true, id: pinned }
       : { ok: false, code: "SENDER_MISSING" };
   }
-  const matches = new Set();
-  if (outboxSet.has(name)) matches.add(name);
-  for (const [pluginId, slug] of registrySlugs) {
-    if (slug === name && outboxSet.has(pluginId)) matches.add(pluginId);
-  }
-  if (matches.size === 0) return { ok: false, code: "SENDER_MISSING" };
-  if (matches.size > 1) return { ok: false, code: "SENDER_AMBIGUOUS" };
-  return { ok: true, id: [...matches][0] };
+  const id = names.get(name);
+  if (id) return { ok: true, id };
+  return { ok: false, code: id === null ? "SENDER_AMBIGUOUS" : "SENDER_MISSING" };
 }
 
 function unmountedSenders(outboxes, explicitSenders) {
@@ -349,13 +349,13 @@ async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic
   const streamKey = `${topicKey}\u0000${after === null ? "\u0001null" : after}`;
   const entries = cache.get(streamKey);
 
-  const sent = await knock(runtime, senderId, OUTBOX_ROUTE, {
+  const sent = await knock(runtime, senderId, OUTBOX_ROUTE, JSON.stringify({
     courier: COURIER_VERSION,
     op: "since",
     topic,
     after,
     limit,
-  });
+  }));
   let outcome;
   if (!sent.ok) {
     if (sent.code === "UNKNOWN_TOPIC") unknownTopics.add(topicKey);
@@ -393,10 +393,11 @@ export async function runCourier(runtime, options = {}) {
 
   const senders = new Set(outboxes);
   const registrySlugs = outboxes.length > 0 ? await readRegistrySlugs(runtime) : new Map();
+  const names = nameSenders(senders, registrySlugs);
 
   let targetSenderId = null;
   if (filterFrom !== null) {
-    const target = resolveSender(filterFrom, senders, registrySlugs, options.senders);
+    const target = resolveSender(filterFrom, senders, names, options.senders);
     if (!target.ok) {
       problems.push({ plugin: filterFrom, code: target.code, ...(filterTopic ? { topic: filterTopic } : {}) });
       return report;
@@ -406,7 +407,7 @@ export async function runCourier(runtime, options = {}) {
 
   const now = Date.now();
   const slotsByReceiver = [];
-  const wantsBody = isKick ? { courier: COURIER_VERSION, op: "wants", kick: true } : { courier: COURIER_VERSION, op: "wants" };
+  const wantsBody = JSON.stringify({ courier: COURIER_VERSION, op: "wants", kick: isKick || undefined });
 
   for (const receiver of inboxes) {
     const asked = await knock(runtime, receiver, INBOX_ROUTE, wantsBody);
@@ -427,12 +428,10 @@ export async function runCourier(runtime, options = {}) {
     const receiverSlots = [];
 
     // Resolve explicit sender names first so a sibling wildcard want on the same topic skips them.
-    const resolvedExplicit = new Map();
     for (const want of receiverWants) {
       if (want.from === "*") continue;
-      const resolved = resolveSender(want.from, senders, registrySlugs, options.senders);
-      resolvedExplicit.set(want, resolved);
-      if (resolved.ok) explicitPairs.add(`${resolved.id}\u0000${want.topic}`);
+      want.resolved = resolveSender(want.from, senders, names, options.senders);
+      if (want.resolved.ok) explicitPairs.add(`${want.resolved.id}\u0000${want.topic}`);
     }
 
     for (const want of receiverWants) {
@@ -455,9 +454,7 @@ export async function runCourier(runtime, options = {}) {
           senderId,
           deliverFrom: senderId,
           after: want.cursors.has(senderId) ? want.cursors.get(senderId) : want.after,
-          revision: want.hasRevisions
-            ? (want.revisions.has(senderId) ? want.revisions.get(senderId) : null)
-            : undefined,
+          revision: want.revisions && (want.revisions.get(senderId) ?? null),
           needsAdoption: false,
           barePages: 0,
           wildcard: true,
@@ -466,7 +463,7 @@ export async function runCourier(runtime, options = {}) {
           receiverSlots.push({ receiver, topic: want.topic, limit: want.limit, senders: slotSenders });
         }
       } else {
-        const resolved = resolvedExplicit.get(want);
+        const { resolved, revision } = want;
         if (!resolved.ok) {
           if (targetSenderId === null || want.from === filterFrom) {
             problems.push({ plugin: receiver, code: resolved.code, from: want.from, topic: want.topic });
@@ -476,7 +473,6 @@ export async function runCourier(runtime, options = {}) {
         if (targetSenderId !== null && resolved.id !== targetSenderId) continue;
         if (want.backedOff) continue;
         let after = want.after;
-        const revision = Object.hasOwn(want, "revision") ? want.revision : undefined;
         let needsAdoption = false;
         if (typeof want.sender === "string" && want.sender !== resolved.id) {
           // This cursor was saved for a different outbox. The new one starts from the beginning.
@@ -510,15 +506,10 @@ export async function runCourier(runtime, options = {}) {
 
   // Interleave declared wants across receivers so no single receiver monopolizes the front of the queue.
   const queue = [];
-  for (let depth = 0; ; depth += 1) {
-    let added = false;
-    for (const receiverSlots of slotsByReceiver) {
-      if (depth < receiverSlots.length) {
-        queue.push(receiverSlots[depth]);
-        added = true;
-      }
+  for (let depth = 0; slotsByReceiver.some((slots) => depth < slots.length); depth += 1) {
+    for (const slots of slotsByReceiver) {
+      if (depth < slots.length) queue.push(slots[depth]);
     }
-    if (!added) break;
   }
 
   let budget = limits.handoffsPerRun;
@@ -528,7 +519,7 @@ export async function runCourier(runtime, options = {}) {
   for (let index = 0; index < queue.length; index += 1) {
     const slot = queue[index];
     while (slot.senders.length > 0) {
-      const sub = slot.senders[0];
+      const sub = slot.senders.shift();
       // Only a nonempty accepted handoff spends the budget; if budget is 0, still clear already-cached empty senders in memory.
       if (budget <= 0) {
         const cached = sub.needsAdoption
@@ -539,7 +530,6 @@ export async function runCourier(runtime, options = {}) {
           ((cached.ok && cached.batch.items.length === 0 && (cached.batch.next === null || cached.batch.next === sub.after)) ||
             (!cached.ok && sub.wildcard && cached.code === "UNKNOWN_TOPIC"))
         ) {
-          slot.senders.shift();
           continue;
         }
         report.unfinished = true;
@@ -556,12 +546,10 @@ export async function runCourier(runtime, options = {}) {
         );
         if (!stamp.ok) {
           problems.push({ plugin: slot.receiver, code: stamp.code, route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
-          slot.senders.shift();
           continue;
         }
-        if (stamp.data?.bound !== true) {
+        if (stamp.data.bound !== true) {
           report.unfinished = true;
-          slot.senders.shift();
           continue;
         }
         if (isRevision(stamp.data.revision)) sub.revision = stamp.data.revision;
@@ -581,7 +569,6 @@ export async function runCourier(runtime, options = {}) {
         if (!(sub.wildcard && polled.code === "UNKNOWN_TOPIC")) {
           problems.push({ plugin: sub.senderId, code: polled.code, route: OUTBOX_ROUTE, topic: slot.topic });
         }
-        slot.senders.shift();
         continue;
       }
       const { batch } = polled;
@@ -591,17 +578,14 @@ export async function runCourier(runtime, options = {}) {
           report.unfinished = true;
           problems.push({ plugin: sub.senderId, code: "STALLED", route: OUTBOX_ROUTE, topic: slot.topic });
         }
-        slot.senders.shift();
         continue;
       }
       if (batch.items.length === 0 && sub.barePages >= limits.handoffsPerRun) {
         report.unfinished = true;
-        slot.senders.shift();
         continue;
       }
 
       const stalled = batch.items.length > 0 && batch.more === true && !advanced;
-      slot.senders.shift();
       const given = await knock(
         runtime,
         slot.receiver,
@@ -611,20 +595,14 @@ export async function runCourier(runtime, options = {}) {
       if (!given.ok) {
         problems.push({ plugin: slot.receiver, code: given.code, route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
       } else {
-        const rejected = given.data?.moved === false;
-        const saved = Number.isInteger(given.data?.saved) && given.data.saved > 0
-          ? Math.min(given.data.saved, batch.items.length)
-          : 0;
-        if (batch.items.length > 0) {
-          if (!rejected) {
-            budget -= 1;
-            report.handoffs += 1;
-            report.delivered += batch.items.length;
-          } else if (saved > 0) {
-            budget -= 1;
-            report.handoffs += 1;
-            report.delivered += saved;
-          }
+        const rejected = given.data.moved === false;
+        let carried = batch.items.length;
+        // A refused cursor counts only the items the receiver says it saved.
+        if (rejected) carried = Number.isInteger(given.data.saved) ? Math.min(given.data.saved, carried) : 0;
+        if (carried > 0) {
+          budget -= 1;
+          report.handoffs += 1;
+          report.delivered += carried;
         }
         if (stalled) {
           report.unfinished = true;
@@ -635,11 +613,8 @@ export async function runCourier(runtime, options = {}) {
         } else {
           if (batch.items.length === 0) sub.barePages += 1;
           sub.after = batch.next;
-          if (isRevision(given.data.revision)) sub.revision = given.data.revision;
-          else sub.revision = undefined;
-          if (batch.more && batch.next !== null) {
-            slot.senders.push(sub);
-          }
+          sub.revision = isRevision(given.data.revision) ? given.data.revision : undefined;
+          if (batch.more) slot.senders.push(sub);
         }
       }
       // Yield after one handoff on this `(receiver, want)` slot so later subscriptions get their turn.
