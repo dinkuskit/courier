@@ -3,9 +3,10 @@
  * - `courierScheduled()` from the Cloudflare Worker's `scheduled()` handler,
  *   which the store's once-a-minute timer calls as the guaranteed backstop;
  * - `courierKick({ from, topic })` inside `ctx.waitUntil(...)` right after a
- *   route writes urgent news (such as `order.paid`), carrying only that topic
+ *   route writes news its sender gives out at once, carrying only that topic
  *   within a small handoff budget so the request stays under Cloudflare Free's
- *   50-D1-query ceiling.
+ *   50-D1-query ceiling. (Commerce holds its news for 60 seconds, so a kick
+ *   for `order.paid` finds nothing; the timer carries it.)
  *
  * Both reach EmDash through `withEmDashRuntime()`, EmDash's own entry point for
  * work outside a request, so a run needs nobody signed in. (A Node store's way
@@ -22,8 +23,17 @@ const ABANDONED_AFTER_MS = 60_000;
 let flight = null;
 const kicking = new Map();
 
+const WIRING_HELP = {
+  SENDER_NOT_MOUNTED: ({ plugin, from }) => `senders["${from}"] is "${plugin}", but no installed plugin with that id sends news`,
+  SENDER_UNMAPPED: ({ plugin }) => `"${plugin}" sends news, but the store does not say which sender it is; add it to senders`,
+};
+
 function logReport(report) {
   if (!report) return;
+  // These lose news until the store's own code changes, so they are errors, logged on every scheduled run.
+  if (Array.isArray(report.wiring)) {
+    for (const problem of report.wiring) console.error(`[courier] ${problem.code}: ${WIRING_HELP[problem.code](problem)}`);
+  }
   if (Array.isArray(report.problems)) {
     for (const problem of report.problems) {
       const where = [problem.plugin, problem.route, problem.from, problem.topic].filter(Boolean).join(" ");

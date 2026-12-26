@@ -1,6 +1,6 @@
 {
   "name": "@dinkuskit/courier",
-  "version": "0.2.0",
+  "version": "0.2.3",
   "description": "Carries news between the plugins installed in one EmDash store",
   "type": "module",
   "license": "MIT",
@@ -8,6 +8,11 @@
     "type": "git",
     "url": "git+https://github.com/dinkuskit/courier.git"
   },
+  "homepage": "https://github.com/dinkuskit/courier#readme",
+  "bugs": {
+    "url": "https://github.com/dinkuskit/courier/issues"
+  },
+  "keywords": ["emdash", "dinkuskit", "courier", "plugin-communication"],
   "engines": {
     "node": ">=24.15.0 <25"
   },
@@ -16,6 +21,8 @@
     "README.md",
     "LICENSE"
   ],
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
   "exports": {
     ".": {
       "types": "./src/index.d.ts",
@@ -39,9 +46,9 @@
   },
   "devDependencies": {
     "@astrojs/react": "7.0.1",
-    "@emdash-cms/sandbox-workerd": "0.9.10",
+    "@emdash-cms/sandbox-workerd": "0.9.11",
     "astro": "7.3.8",
-    "emdash": "1.7.1",
+    "emdash": "1.8.0",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "rolldown": "1.2.19",

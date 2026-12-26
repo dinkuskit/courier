@@ -1,0 +1,72 @@
+name: Publish @dinkuskit/courier to npm
+
+# Pushing a vX.Y.Z tag whose version matches package.json runs the suite and
+# publishes @dinkuskit/courier to npm via OIDC Trusted Publishing using the
+# shared dinkuskit/.github reusable workflow. "Run workflow" on the same tag
+# retries a publish.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: courier-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify tag and run test suite
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Check repository visibility
+        if: ${{ github.event.repository.visibility != 'public' }}
+        run: |
+          echo "::error title=Public repository required::npm OIDC Trusted Publishing requires a public GitHub repository."
+          exit 1
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Check the tag names package.json's version
+        id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(node -p 'require("./package.json").version')"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match package.json version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node node_modules/workerd/install.js
+      - run: npm run typecheck
+      - run: npm test
+
+  publish-npm:
+    name: Publish @dinkuskit/courier to npm from the version tag
+    needs: [verify]
+    uses: dinkuskit/.github/.github/workflows/npm-publish.yml@93b06d027d6041d119c7b07643074a3551a16cc5
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      version: ${{ needs.verify.outputs.version }}
+      release_mode: stable
+      build_script: ""

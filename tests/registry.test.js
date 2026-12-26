@@ -16,9 +16,10 @@ import { WorkerdSandboxRunner } from "@emdash-cms/sandbox-workerd/sandbox";
 import { createDialect } from "emdash/db/sqlite";
 import { EmDashRuntime, dispatchPluginApiRequest } from "emdash/internal/plugin-test-runtime";
 import { rolldown } from "rolldown";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 
-import { findDoors, runCourier } from "../src/index.js";
+import { checkSenders, findDoors, runCourier } from "../src/index.js";
+import { courierScheduled } from "../src/store.js";
 
 const SENDER = "proof-sender";
 const RECEIVER = "proof-receiver";
@@ -74,7 +75,8 @@ beforeAll(async () => {
       return answer.data;
     },
     async stop() {
-      try { await runtime.getSandboxRunner()?.terminateAll(); } catch {}
+      // EmDash keeps one sandbox runner and its loaded plugins per process; shutdown clears both for the next store.
+      try { await runtime.shutdown(); } catch {}
       try { await runtime.db.destroy(); } catch {}
       rmSync(dir, { recursive: true, force: true });
     },
@@ -133,6 +135,97 @@ describe("the doors in EmDash's Registry sandbox", () => {
   });
 });
 
+/** A store whose sandboxed plugins run under opaque Registry ids, with no `_plugin_state` rows: `[id, code file, door]` each. */
+async function startOpaqueStore(plugins) {
+  const dir = mkdtempSync(join(tmpdir(), "courier-registry-opaque-"));
+  const url = `file:${join(dir, "store.db")}`;
+  const runtime = await EmDashRuntime.create({
+    config: { database: { entrypoint: `courier-registry-opaque-${crypto.randomUUID()}`, type: "sqlite", config: { url } } },
+    plugins: [],
+    createDialect: () => createDialect({ url }),
+    createStorage: null,
+    createScheduler: null,
+    sandboxEnabled: true,
+    createSandboxRunner: (options) => new WorkerdSandboxRunner(options),
+    sandboxedPluginEntries: await Promise.all(plugins.map(async ([id, file, door]) => ({
+      id, version: "1.0.0", code: await bundle(file), capabilities: [], storage: {}, hooks: [],
+      routes: [{ name: door, ...DOOR }, { name: "peek", ...DOOR }],
+    }))),
+  });
+  return {
+    runtime,
+    async peek(pluginId) {
+      const answer = await runtime.handlePluginApiRoute(pluginId, "POST", "peek", new Request("https://store.test/", { method: "POST", body: "{}" }));
+      expect(answer.success, JSON.stringify(answer.error)).toBe(true);
+      return answer.data;
+    },
+    async stop() {
+      // EmDash keeps one sandbox runner and its loaded plugins per process; shutdown clears both for the next store.
+      try { await runtime.shutdown(); } catch {}
+      try { await runtime.db.destroy(); } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+describe("a store that mounts its plugins from the site's config, so none has a _plugin_state row", () => {
+  const COMMERCE = "r_gshdrqaldna3r7sn";
+  const EMAIL = "r_abcdefghijklmnop";
+  const ABSENT = "r_bbbbbbbbbbbbbbbb";
+  let mounted;
+
+  beforeAll(async () => {
+    mounted = await startOpaqueStore([
+      [COMMERCE, "./registry/sender.js", "courier/outbox"],
+      [EMAIL, "./registry/receiver.js", "courier/inbox"],
+    ]);
+  }, 60_000);
+
+  afterAll(async () => { await mounted?.stop(); });
+
+  test("without a right senders map the timer names the exact id and delivers nothing; with it, the waiting news arrives", async () => {
+    const rows = await mounted.runtime.db.selectFrom("_plugin_state").selectAll().where("plugin_id", "in", [COMMERCE, EMAIL]).execute();
+    expect(rows.filter((row) => row.registry_slug)).toEqual([]);
+
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const tick = async (senders) => {
+      errors.mockClear();
+      const report = await courierScheduled({ senders, withEmDashRuntime: async (fn) => fn(mounted.runtime) })({}, {}, { waitUntil() {} });
+      return { report, logged: errors.mock.calls.map(([line]) => line).filter((line) => String(line).startsWith("[courier]")) };
+    };
+    try {
+      const unmapped = [{ plugin: COMMERCE, code: "SENDER_UNMAPPED" }];
+      expect(await checkSenders(mounted.runtime)).toEqual(unmapped);
+      const silent = await tick(undefined);
+      expect(silent.report).toMatchObject({ receivers: 1, handoffs: 0, delivered: 0, wiring: unmapped });
+      expect(silent.logged).toEqual([expect.stringMatching(new RegExp(`^\\[courier\\] SENDER_UNMAPPED: .*${COMMERCE}`))]);
+
+      const wrong = { [SENDER]: ABSENT };
+      const both = [{ plugin: ABSENT, code: "SENDER_NOT_MOUNTED", from: SENDER }, ...unmapped];
+      expect(await checkSenders(mounted.runtime, { senders: wrong })).toEqual(both);
+      const pinned = await tick(wrong);
+      expect(pinned.report).toMatchObject({ handoffs: 0, delivered: 0, wiring: both });
+      expect(pinned.logged).toHaveLength(2);
+      expect(pinned.logged[0]).toContain(`SENDER_NOT_MOUNTED: senders["${SENDER}"] is "${ABSENT}"`);
+      expect(await mounted.peek(EMAIL)).toEqual({ got: [], bookmark: null });
+
+      const right = { [SENDER]: COMMERCE };
+      expect(await checkSenders(mounted.runtime, { senders: right })).toEqual([]);
+      const delivered = await tick(right);
+      expect(delivered.report).toMatchObject({ receivers: 1, handoffs: 2, delivered: 3, unfinished: false, problems: [], wiring: [] });
+      expect(delivered.logged).toEqual([]);
+      expect(await mounted.peek(EMAIL)).toEqual({
+        got: ["got:order-1:shipment-1", "got:order-2:shipment-1", "got:order-3:shipment-1"],
+        bookmark: "3",
+      });
+    } finally {
+      errors.mockRestore();
+      warnings.mockRestore();
+    }
+  });
+});
+
 describe("opaque Registry ids resolved by _plugin_state.registry_slug (issue #3)", () => {
   const OPAQUE_SENDER = "r_gshdrqaldna3r7sn";
   const OPAQUE_SENDER_ALT = "r_bbbbbbbbbbbbbbbb";
@@ -141,47 +234,17 @@ describe("opaque Registry ids resolved by _plugin_state.registry_slug (issue #3)
   let hasRegistrySlugColumn = false;
 
   beforeAll(async () => {
-    const dir = mkdtempSync(join(tmpdir(), "courier-registry-opaque-"));
-    const url = `file:${join(dir, "store.db")}`;
-    const senderCode = await bundle("./registry/sender.js");
-    const receiverCode = await bundle("./registry/receiver.js");
-    const entry = (id, code, door) => ({
-      id, version: "1.0.0", code, capabilities: [], storage: {}, hooks: [],
-      routes: [{ name: door, ...DOOR }, { name: "peek", ...DOOR }],
-    });
-    const runtime = await EmDashRuntime.create({
-      config: { database: { entrypoint: `courier-registry-opaque-${crypto.randomUUID()}`, type: "sqlite", config: { url } } },
-      plugins: [],
-      createDialect: () => createDialect({ url }),
-      createStorage: null,
-      createScheduler: null,
-      sandboxEnabled: true,
-      createSandboxRunner: (options) => new WorkerdSandboxRunner(options),
-      sandboxedPluginEntries: [
-        entry(OPAQUE_SENDER, senderCode, "courier/outbox"),
-        entry(OPAQUE_SENDER_ALT, senderCode, "courier/outbox"),
-        entry(OPAQUE_RECEIVER, receiverCode, "courier/inbox"),
-      ],
-    });
+    opaqueStore = await startOpaqueStore([
+      [OPAQUE_SENDER, "./registry/sender.js", "courier/outbox"],
+      [OPAQUE_SENDER_ALT, "./registry/sender.js", "courier/outbox"],
+      [OPAQUE_RECEIVER, "./registry/receiver.js", "courier/inbox"],
+    ]);
     try {
-      await runtime.db.selectFrom("_plugin_state").select("registry_slug").limit(1).execute();
+      await opaqueStore.runtime.db.selectFrom("_plugin_state").select("registry_slug").limit(1).execute();
       hasRegistrySlugColumn = true;
     } catch {
       hasRegistrySlugColumn = false;
     }
-    opaqueStore = {
-      runtime,
-      async peek(pluginId) {
-        const answer = await runtime.handlePluginApiRoute(pluginId, "POST", "peek", new Request("https://store.test/", { method: "POST", body: "{}" }));
-        expect(answer.success, JSON.stringify(answer.error)).toBe(true);
-        return answer.data;
-      },
-      async stop() {
-        try { await runtime.getSandboxRunner()?.terminateAll(); } catch {}
-        try { await runtime.db.destroy(); } catch {}
-        rmSync(dir, { recursive: true, force: true });
-      },
-    };
   }, 60_000);
 
   afterAll(async () => { await opaqueStore?.stop(); });

@@ -30,6 +30,13 @@ export interface CourierProblem {
   topic?: string;
 }
 
+/** One fault in the store's `senders` map; `plugin` is the exact plugin id. */
+export type SenderProblem =
+  /** `senders[from]` names `plugin`, which has no installed outbox. */
+  | { code: "SENDER_NOT_MOUNTED"; plugin: string; from: string }
+  /** `plugin` is an installed outbox with an opaque Registry id that nothing names. */
+  | { code: "SENDER_UNMAPPED"; plugin: string };
+
 export interface CourierReport {
   receivers: number;
   handoffs: number;
@@ -37,6 +44,11 @@ export interface CourierReport {
   /** True when news is still waiting: the run hit its limit, a sender stalled, or a cursor write was refused while more news remained. */
   unfinished: boolean;
   problems: CourierProblem[];
+  /**
+   * What `checkSenders` finds wrong with the store's `senders` map, for an admin notice. Always empty on a kick.
+   * `SENDER_UNMAPPED` is listed only when a receiver's sender was also `SENDER_MISSING` in this run.
+   */
+  wiring: SenderProblem[];
 }
 
 /** The part of EmDash's runtime the courier uses. */
@@ -46,7 +58,7 @@ export interface CourierRuntime {
   sandboxedPluginEntries?: ReadonlyArray<{ id: string }>;
   /** EmDash's Kysely database, used read-only for `_plugin_state.registry_slug` resolution. */
   db?: { selectFrom?(table: never): unknown };
-  getPluginRouteMeta(pluginId: string, path: string): { public?: boolean; methods?: ReadonlyArray<string> } | null;
+  getPluginRouteMeta(pluginId: string, path: string): { public?: boolean; methods?: readonly string[] } | null;
   handlePluginApiRoute(
     pluginId: string,
     method: string,
@@ -73,4 +85,9 @@ export declare function findDoors(
   runtime: CourierRuntime,
   ids?: string[],
 ): { outboxes: string[]; inboxes: string[]; problems: CourierProblem[] };
+/** Checks `options.senders` against the installed outboxes. An empty list means the wiring is sound. */
+export declare function checkSenders(
+  runtime: CourierRuntime,
+  options?: Pick<CourierOptions, "senders">,
+): Promise<SenderProblem[]>;
 export declare function runCourier(runtime: CourierRuntime, options?: CourierOptions): Promise<CourierReport>;
