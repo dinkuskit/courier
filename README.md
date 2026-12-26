@@ -18,11 +18,14 @@ The contract a plugin implements is in [docs/doors.md](docs/doors.md).
 
 ## Add it to a store
 
-The DinkusKit store template will run it from the timer it already has. Any other EmDash site on
-Cloudflare, on EmDash 1.4.0 or later:
+The DinkusKit store template runs the courier from its existing timer. For
+other Cloudflare stores using EmDash `>=1.4.0 <2`, install the package in the
+store project:
 
 ```sh
-npm install github:dinkuskit/courier#<tag>
+npm install @dinkuskit/courier
+# or
+pnpm add @dinkuskit/courier
 ```
 
 **Cloudflare.** Run it from the Worker's `scheduled()` handler, which a once a
@@ -121,7 +124,7 @@ door. It shows that:
    and even the store's administrator is refused, through EmDash's own
    plugin-route policy code.
 
-CI runs it on EmDash 1.5.0 and 1.7.1.
+CI runs the suite on EmDash 1.5.0, 1.7.1 and 1.8.0 (the lockfile version).
 
 ## Development
 
@@ -130,6 +133,3 @@ npm ci --ignore-scripts
 npm run typecheck
 npm test
 ```
-
-Product and contract decisions are GrillTrack ledger entries in
-`.grilltrack/`. Change them only with `./scripts/grilltrack --project .`.
