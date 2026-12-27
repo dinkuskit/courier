@@ -328,7 +328,11 @@ function peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit) {
   const entries = cache.get(`${topicKey}\u0000${after === null ? "\u0001null" : after}`);
   if (!entries) return null;
   for (const entry of entries) {
-    if (!entry.outcome.ok) return entry.outcome;
+    if (!entry.outcome.ok) {
+      // A rejected page can include an oversized item beyond another receiver's limit.
+      if (entry.outcome.code === "BAD_BATCH" && entry.limit !== limit) continue;
+      return entry.outcome;
+    }
     const { batch } = entry.outcome;
     if (entry.limit === limit || (entry.limit >= limit && batch.items.length <= limit) || (entry.limit < limit && !batch.more)) {
       return entry.outcome;

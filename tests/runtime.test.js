@@ -116,6 +116,45 @@ describe("delivering with nobody signed in", () => {
     expect(await invites()).toEqual(["order-1:shipment-1", "order-3:shipment-1"]);
   });
 
+  test("a rejected shipment page does not block a smaller page at the same bookmark", async () => {
+    await store.stop();
+    const reads = [];
+    const outbox = shop.routes["courier/outbox"];
+    const sender = definePlugin({
+      ...shop,
+      routes: { ...shop.routes, "courier/outbox": {
+        ...outbox,
+        handler: async (route, ctx) => {
+          reads.push([route.input.after, route.input.limit]);
+          const page = await outbox.handler(route, ctx);
+          const third = page.items.find(item => item.data.orderId === "order-3");
+          if (third) third.data.details = "x".repeat(1024);
+          return page;
+        },
+      } },
+    });
+    const mailed = [];
+    const mail = definePlugin({
+      id: "test-shipping-mail", version: "1.0.0",
+      routes: { "courier/inbox": inboxDoor({
+        wants: [{ from: SHOP, topic: "order.shipped", limit: 2 }],
+        deliver: async ({ items }) => { mailed.push(...items.map(item => item.data.orderId)); return items.length; },
+      }) },
+    });
+    const archive = definePlugin({ ...reviews, id: "test-archive" });
+    store = await startStore([sender, archive, reviews, mail]);
+    await ship(1, 3);
+    const first = await runCourier(store.runtime, { limits: { itemBytes: 1024 } });
+    expect(reads).toEqual([[null, 50], [null, 2], ["2", 2]]); // Archive and Reviews share the rejected read.
+    expect(first.problems.map(problem => problem.code)).toEqual(["BAD_BATCH", "BAD_BATCH", "BAD_BATCH"]);
+    expect(await reviewsBookmark()).toBeNull();
+    expect(mailed).toEqual(["order-1", "order-2"]);
+
+    expect(await runCourier(store.runtime)).toMatchObject({ delivered: 7, problems: [] });
+    expect(await invites()).toHaveLength(3);
+    expect(mailed).toEqual(["order-1", "order-2", "order-3"]);
+  });
+
   test("a second run with nothing new hands nothing over", async () => {
     await ship(1, 2);
     await runCourier(store.runtime);
