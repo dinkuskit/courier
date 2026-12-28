@@ -17,11 +17,18 @@ Use it for news that may arrive about a minute late: an order shipped, for
 Reviews; a scheduled product page published, for Commerce. When a shopper is
 waiting, or a minute late costs money, ask inline during the request instead.
 A sender may also hold its own news: Commerce gives out `order.shipped`,
-`order.paid` and `cart.left` only once an item is 60 seconds old, so expect
-those one to two minutes after the event. For a sender that gives its news out
-at once, host store code can pass `courierKick({ from, topic })` to
-`ctx.waitUntil(...)`, with the 60-second timer as the guaranteed durability
-backstop.
+`order.tracking_updated`, `order.paid` and `cart.left` only once an item is 60
+seconds old, so expect those one to two minutes after the event. For a sender
+that gives its news out at once, host store code can pass
+`courierKick({ from, topic })` to `ctx.waitUntil(...)`, with the 60-second
+timer as the guaranteed durability backstop.
+
+### Commerce shipping topics
+
+| Topic | Item id | Purpose |
+| --- | --- | --- |
+| `order.shipped` | `<orderId>:shipped` | One-per-order shipment confirmation. Kept one-per-order so Reviews never sends duplicate review requests. |
+| `order.tracking_updated` | `<orderId>:tracking:<seq>` | Post-send tracking updates carried to Store emails. Whole item stays `<= 7,500 B` (within the courier's 8 KB limit), held by Commerce for `SETTLED_MS = 60_000`, and `courierKick` eligible. |
 
 ## The two doors
 
@@ -248,10 +255,13 @@ import { courierKick } from "@dinkuskit/courier/store";
 ctx.waitUntil(courierKick({ from: "my-warehouse", topic: "stock.counted" }));
 ```
 
-**Do not kick for Commerce's topics.** Commerce holds each item until it is 60
-seconds old (`SETTLED_MS` in its outbox), so that one saved a moment later under
-an earlier time is never passed by. A kick right after a payment therefore finds
-nothing; the timer carries `order.paid`.
+**Commerce's settled topics and `courierKick`.** Commerce holds each item
+until it is 60 seconds old (`SETTLED_MS = 60_000` in its outbox), so that one
+saved a moment later under an earlier time is never passed by. A kick right
+after a payment therefore finds nothing; the 60-second timer carries
+`order.paid`. `order.tracking_updated` is `courierKick` eligible as a
+best-effort nudge (`courierKick({ from: "dinkus-commerce", topic: "order.tracking_updated" })`),
+with the 60-second scheduled timer remaining the guaranteed durability backstop.
 
 `courierKick` filters to that topic (and optional sender), defaults to at most
 2 handoffs, skips `lastVisit` writes, coalesces duplicate in-flight kicks for
