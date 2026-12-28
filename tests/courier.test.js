@@ -469,13 +469,14 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
     expect(outboxReads).toBe(2);
   });
 
-  test("does not collide after: '\\u0001null' or 'null' with after: null in outbox cache", async () => {
+  test("does not collide sentinel cursor or literal 'null' with null cursor in outbox cache", async () => {
+    const sentinelCursor = `${String.fromCharCode(1)}null`;
     const deliveredByReceiver = { crafted: [], literalNull: [], real: [] };
     const outboxCalls = [];
     const runtime = fakeRuntime({
       "a-crafted courier/inbox": (body) => {
         if (body.op === "wants") {
-          return { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: "\u0001null" }] } };
+          return { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: sentinelCursor }] } };
         }
         deliveredByReceiver.crafted.push(...body.items.map((it) => it.id));
         return { success: true, data: { courier: 1, saved: body.items.length, moved: true } };
@@ -496,7 +497,7 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
       }), countedKv()),
       "shop courier/outbox": (body) => {
         outboxCalls.push(body.after);
-        if (body.after === "\u0001null") {
+        if (body.after === sentinelCursor) {
           return { success: false, error: { code: "BAD_CURSOR", message: "bad cursor" } };
         }
         if (body.after === "null") {
@@ -508,7 +509,7 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
     });
 
     const report = await runCourier(runtime);
-    expect(outboxCalls).toEqual(["\u0001null", "null", null]);
+    expect(outboxCalls).toEqual([sentinelCursor, "null", null]);
     expect(deliveredByReceiver).toEqual({
       crafted: [],
       literalNull: ["lit-1"],
@@ -523,11 +524,16 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
   });
 
   test("does not collide NUL-containing sender/topic pairs across outbox cache, unknownTopics, readWants, normalizeWants, or explicitPairs", async () => {
+    const NUL = String.fromCharCode(0);
+    const SOH = String.fromCharCode(1);
+    const senderAB = `a${NUL}b`;
+    const topicBC = `b${NUL}c`;
+    const craftedTopic = `order.shipped${NUL}${SOH}null`;
     const delivered = [];
     const seenOutboxPolls = [];
     const runtime = fakeRuntime({
-      // readWants deduping (`seen`) and explicitPairs must distinguish ("a\u0000b", "c") from ("a", "b\u0000c"),
-      // and outbox cache + unknownTopics must distinguish embedded NUL + \u0001null combinations.
+      // readWants deduping (`seen`) and explicitPairs must distinguish (senderAB, "c") from ("a", topicBC),
+      // and outbox cache + unknownTopics must distinguish embedded control-byte combinations.
       "a-crafted courier/inbox": (body) => {
         if (body.op === "wants") {
           return {
@@ -535,9 +541,9 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
             data: {
               courier: 1,
               wants: [
-                { from: "a", topic: "b\u0000c", after: null },
-                { from: "a\u0000b", topic: "c", after: null },
-                { from: "shop", topic: "order.shipped\u0000\u0001null", after: "x" },
+                { from: "a", topic: topicBC, after: null },
+                { from: senderAB, topic: "c", after: null },
+                { from: "shop", topic: craftedTopic, after: "x" },
                 { from: "shop", topic: "order.shipped", after: null },
               ],
             },
@@ -548,8 +554,8 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
       },
       "b-real courier/inbox": wrapDoor(inboxDoor({
         wants: [
-          { from: "a\u0000b", topic: "c" },
-          { from: "a", topic: "b\u0000c" },
+          { from: senderAB, topic: "c" },
+          { from: "a", topic: topicBC },
           { from: "shop", topic: "order.shipped" },
         ],
         deliver: async ({ from, topic, items }) => {
@@ -561,13 +567,13 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
         seenOutboxPolls.push({ plugin: "a", topic: body.topic, after: body.after });
         return { success: false, error: { code: "UNKNOWN_TOPIC" } };
       },
-      "a\u0000b courier/outbox": (body) => {
-        seenOutboxPolls.push({ plugin: "a\u0000b", topic: body.topic, after: body.after });
+      [`${senderAB} courier/outbox`]: (body) => {
+        seenOutboxPolls.push({ plugin: senderAB, topic: body.topic, after: body.after });
         return { success: true, data: { courier: 1, items: [item("ab-1")], next: "1", more: false } };
       },
       "shop courier/outbox": (body) => {
         seenOutboxPolls.push({ plugin: "shop", topic: body.topic, after: body.after });
-        if (body.topic === "order.shipped\u0000\u0001null") {
+        if (body.topic === craftedTopic) {
           return { success: false, error: { code: "UNKNOWN_TOPIC" } };
         }
         expect(body.topic).toBe("order.shipped");
@@ -583,28 +589,31 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
       delivered: 4,
       unfinished: false,
     });
-    // ("a", "b\u0000c") and ("shop", "order.shipped\u0000\u0001null") each fail once (cached in unknownTopics on b-real's pass);
-    // ("a\u0000b", "c") and ("shop", "order.shipped") each poll once and share their batch across both receivers.
+    // ("a", topicBC) and ("shop", craftedTopic) each fail once (cached in unknownTopics on b-real's pass);
+    // (senderAB, "c") and ("shop", "order.shipped") each poll once and share their batch across both receivers.
     expect(seenOutboxPolls).toEqual([
-      { plugin: "a", topic: "b\u0000c", after: null },
-      { plugin: "a\u0000b", topic: "c", after: null },
-      { plugin: "shop", topic: "order.shipped\u0000\u0001null", after: "x" },
+      { plugin: "a", topic: topicBC, after: null },
+      { plugin: senderAB, topic: "c", after: null },
+      { plugin: "shop", topic: craftedTopic, after: "x" },
       { plugin: "shop", topic: "order.shipped", after: null },
     ]);
     expect(report.problems).toEqual([
-      { plugin: "a", code: "UNKNOWN_TOPIC", route: "courier/outbox", topic: "b\u0000c" },
-      { plugin: "a", code: "UNKNOWN_TOPIC", route: "courier/outbox", topic: "b\u0000c" },
-      { plugin: "shop", code: "UNKNOWN_TOPIC", route: "courier/outbox", topic: "order.shipped\u0000\u0001null" },
+      { plugin: "a", code: "UNKNOWN_TOPIC", route: "courier/outbox", topic: topicBC },
+      { plugin: "a", code: "UNKNOWN_TOPIC", route: "courier/outbox", topic: topicBC },
+      { plugin: "shop", code: "UNKNOWN_TOPIC", route: "courier/outbox", topic: craftedTopic },
     ]);
     expect(delivered).toEqual([
-      { from: "b:a\u0000b", topic: "c", ids: ["ab-1"] },
-      { from: "a\u0000b", topic: "c", ids: ["ab-1"] },
+      { from: `b:${senderAB}`, topic: "c", ids: ["ab-1"] },
+      { from: senderAB, topic: "c", ids: ["ab-1"] },
       { from: "b:shop", topic: "order.shipped", ids: ["real-ship"] },
       { from: "shop", topic: "order.shipped", ids: ["real-ship"] },
     ]);
   });
 
   test("explicitPairs does not skip a NUL-containing sender on wildcard topic", async () => {
+    const NUL = String.fromCharCode(0);
+    const senderAB = `a${NUL}b`;
+    const topicBC = `b${NUL}c`;
     const delivered = [];
     const runtime = fakeRuntime({
       "inbox courier/inbox": (body) => {
@@ -614,7 +623,7 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
             data: {
               courier: 1,
               wants: [
-                { from: "a", topic: "b\u0000c", after: null },
+                { from: "a", topic: topicBC, after: null },
                 { from: "*", topic: "c", after: null },
               ],
             },
@@ -624,12 +633,12 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
         return { success: true, data: { courier: 1, saved: body.items.length, moved: true } };
       },
       "a courier/outbox": (body) => {
-        if (body.topic === "b\u0000c") {
+        if (body.topic === topicBC) {
           return { success: true, data: { courier: 1, items: [item("explicit-1")], next: "1", more: false } };
         }
         return { success: false, error: { code: "UNKNOWN_TOPIC" } };
       },
-      "a\u0000b courier/outbox": (body) => {
+      [`${senderAB} courier/outbox`]: (body) => {
         if (body.topic === "c") {
           return { success: true, data: { courier: 1, items: [item("wild-1")], next: "1", more: false } };
         }
@@ -640,16 +649,19 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
     const report = await runCourier(runtime);
     expect(report).toMatchObject({ receivers: 1, handoffs: 2, delivered: 2, problems: [] });
     expect(delivered).toEqual([
-      { from: "a", topic: "b\u0000c", ids: ["explicit-1"] },
-      { from: "a\u0000b", topic: "c", ids: ["wild-1"] },
+      { from: "a", topic: topicBC, ids: ["explicit-1"] },
+      { from: senderAB, topic: "c", ids: ["wild-1"] },
     ]);
   });
 
   test("courierKick does not coalesce NUL-containing (from, topic) pairs", async () => {
+    const NUL = String.fromCharCode(0);
+    const senderAB = `a${NUL}b`;
+    const topicBC = `b${NUL}c`;
     const polled = [];
     const runtime = fakeRuntime({
-      "a\u0000b courier/outbox": (body) => {
-        polled.push({ sender: "a\u0000b", topic: body.topic });
+      [`${senderAB} courier/outbox`]: (body) => {
+        polled.push({ sender: senderAB, topic: body.topic });
         return { success: true, data: { courier: 1, items: [], next: null, more: false } };
       },
       "a courier/outbox": (body) => {
@@ -657,18 +669,18 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
         return { success: true, data: { courier: 1, items: [], next: null, more: false } };
       },
       "inbox courier/inbox": wrapDoor(inboxDoor({
-        wants: [{ from: "a\u0000b", topic: "c" }, { from: "a", topic: "b\u0000c" }],
+        wants: [{ from: senderAB, topic: "c" }, { from: "a", topic: topicBC }],
         deliver: async ({ items }) => items.length,
       }), countedKv()),
     });
     const withEmDashRuntime = async (fn) => fn(runtime);
-    const p1 = courierKick({ from: "a\u0000b", topic: "c", withEmDashRuntime });
-    const p2 = courierKick({ from: "a", topic: "b\u0000c", withEmDashRuntime });
+    const p1 = courierKick({ from: senderAB, topic: "c", withEmDashRuntime });
+    const p2 = courierKick({ from: "a", topic: topicBC, withEmDashRuntime });
     expect(p1).not.toBe(p2);
     await Promise.all([p1, p2]);
     expect(polled).toEqual([
-      { sender: "a\u0000b", topic: "c" },
-      { sender: "a", topic: "b\u0000c" },
+      { sender: senderAB, topic: "c" },
+      { sender: "a", topic: topicBC },
     ]);
   });
 
