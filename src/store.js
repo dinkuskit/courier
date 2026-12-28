@@ -100,10 +100,12 @@ export function courierKick(options = {}) {
   const topic = typeof opts.topic === "string" ? opts.topic.trim() : "";
   const from = typeof opts.from === "string" ? opts.from.trim() : "";
   if (!topic) return Promise.resolve(null);
-  const key = `${from || "*"}\u0000${topic}`;
-  let active = kicking.get(key);
+  const fromKey = from || "*";
+  let active = kicking.get(fromKey)?.get(topic);
   if (active && Date.now() - active.startedAt >= ABANDONED_AFTER_MS) {
-    kicking.delete(key);
+    const byTopic = kicking.get(fromKey);
+    byTopic.delete(topic);
+    if (byTopic.size === 0) kicking.delete(fromKey);
     active = undefined;
   }
   if (active && active.share) return active.promise;
@@ -121,9 +123,18 @@ export function courierKick(options = {}) {
     limits: { ...opts.limits, handoffsPerRun },
   };
   const entry = beginFlight(runOptions, "the kick", (gate) => {
-    if (kicking.get(key)?.gate === gate) kicking.delete(key);
+    const byTopic = kicking.get(fromKey);
+    if (byTopic?.get(topic)?.gate === gate) {
+      byTopic.delete(topic);
+      if (byTopic.size === 0) kicking.delete(fromKey);
+    }
   });
-  kicking.set(key, entry);
+  let byTopic = kicking.get(fromKey);
+  if (!byTopic) {
+    byTopic = new Map();
+    kicking.set(fromKey, byTopic);
+  }
+  byTopic.set(topic, entry);
   return entry.promise;
 }
 

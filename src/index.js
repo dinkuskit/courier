@@ -159,20 +159,45 @@ function readSenders(value, limits, isValid) {
   return kept;
 }
 
+/** Gets or creates a nested Map slot at `key` inside `map`. */
+function getOrCreateMap(map, key) {
+  let inner = map.get(key);
+  if (!inner) {
+    inner = new Map();
+    map.set(key, inner);
+  }
+  return inner;
+}
+
+/** Returns whether `(first, second)` exists in a two-level `Map<K1, Set<K2>>`. */
+function hasPair(pairSet, first, second) {
+  return pairSet.get(first)?.has(second) ?? false;
+}
+
+/** Inserts `(first, second)` into a two-level `Map<K1, Set<K2>>`, returning true if newly added. */
+function addPair(pairSet, first, second) {
+  let seconds = pairSet.get(first);
+  if (!seconds) {
+    seconds = new Set();
+    pairSet.set(first, seconds);
+  }
+  if (seconds.has(second)) return false;
+  seconds.add(second);
+  return true;
+}
+
 /** A receiver's list of wanted topics, keeping only well-formed entries. */
 function readWants(data, limits, now) {
   if (!Array.isArray(data.wants)) return null;
   const wants = [];
-  const seen = new Set();
+  const seen = new Map();
   for (const want of data.wants.slice(0, limits.wantsPerReceiver)) {
     if (!isRecord(want) || !isName(want.from, limits) || !isName(want.topic, limits)) continue;
     const after = want.after === undefined ? null : want.after;
     if (!isBookmark(after, limits)) continue;
     const asked = Number.isInteger(want.limit) ? want.limit : limits.itemsPerHandoff;
     const limit = Math.min(Math.max(asked, 1), limits.maxItemsPerHandoff);
-    const key = `${want.from}\u0000${want.topic}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (!addPair(seen, want.from, want.topic)) continue;
 
     const entry = { from: want.from, topic: want.topic, after, limit };
     if (want.from === "*") {
@@ -323,9 +348,8 @@ export async function checkSenders(runtime, options = {}) {
 }
 
 function peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit) {
-  const topicKey = `${senderId}\u0000${topic}`;
-  if (unknownTopics.has(topicKey)) return { ok: false, code: "UNKNOWN_TOPIC" };
-  const entries = cache.get(`${topicKey}\u0000${after === null ? "\u0001null" : after}`);
+  if (hasPair(unknownTopics, senderId, topic)) return { ok: false, code: "UNKNOWN_TOPIC" };
+  const entries = cache.get(senderId)?.get(topic)?.get(after);
   if (!entries) return null;
   for (const entry of entries) {
     if (!entry.outcome.ok) {
@@ -349,10 +373,6 @@ async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic
   const cached = peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit);
   if (cached !== null) return cached;
 
-  const topicKey = `${senderId}\u0000${topic}`;
-  const streamKey = `${topicKey}\u0000${after === null ? "\u0001null" : after}`;
-  const entries = cache.get(streamKey);
-
   const sent = await knock(runtime, senderId, OUTBOX_ROUTE, JSON.stringify({
     courier: COURIER_VERSION,
     op: "since",
@@ -362,14 +382,19 @@ async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic
   }));
   let outcome;
   if (!sent.ok) {
-    if (sent.code === "UNKNOWN_TOPIC") unknownTopics.add(topicKey);
+    if (sent.code === "UNKNOWN_TOPIC") addPair(unknownTopics, senderId, topic);
     outcome = { ok: false, code: sent.code };
   } else {
     const batch = readBatch(sent.data, limits, limit);
     outcome = batch ? { ok: true, batch } : { ok: false, code: "BAD_BATCH" };
   }
-  if (entries) entries.push({ limit, outcome });
-  else cache.set(streamKey, [{ limit, outcome }]);
+  const byAfter = getOrCreateMap(getOrCreateMap(cache, senderId), topic);
+  let entries = byAfter.get(after);
+  if (!entries) {
+    entries = [];
+    byAfter.set(after, entries);
+  }
+  entries.push({ limit, outcome });
   return outcome;
 }
 
@@ -427,7 +452,7 @@ export async function runCourier(runtime, options = {}) {
     }
     report.receivers += 1;
 
-    const explicitPairs = new Set();
+    const explicitPairs = new Map();
     const receiverWants = wants.filter((want) => filterTopic === null || want.topic === filterTopic);
     const receiverSlots = [];
 
@@ -435,7 +460,7 @@ export async function runCourier(runtime, options = {}) {
     for (const want of receiverWants) {
       if (want.from === "*") continue;
       want.resolved = resolveSender(want.from, senders, names, options.senders);
-      if (want.resolved.ok) explicitPairs.add(`${want.resolved.id}\u0000${want.topic}`);
+      if (want.resolved.ok) addPair(explicitPairs, want.resolved.id, want.topic);
     }
 
     for (const want of receiverWants) {
@@ -443,7 +468,7 @@ export async function runCourier(runtime, options = {}) {
         const candidates = targetSenderId !== null ? [targetSenderId] : outboxes;
         const eligible = new Set();
         for (const senderId of candidates) {
-          if (senderId === receiver || want.blocked.has(senderId) || explicitPairs.has(`${senderId}\u0000${want.topic}`)) continue;
+          if (senderId === receiver || want.blocked.has(senderId) || hasPair(explicitPairs, senderId, want.topic)) continue;
           eligible.add(senderId);
         }
         // Check unseen senders first, then least-recently-moved senders from `want.cursors` so tail senders never starve across runs.
@@ -518,7 +543,7 @@ export async function runCourier(runtime, options = {}) {
 
   let budget = limits.handoffsPerRun;
   const outboxCache = new Map();
-  const unknownTopics = new Set();
+  const unknownTopics = new Map();
 
   for (let index = 0; index < queue.length; index += 1) {
     const slot = queue[index];
