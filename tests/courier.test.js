@@ -469,6 +469,221 @@ describe("D1 query budget, round-robin fairness, backoff, wildcard, and wants gu
     expect(outboxReads).toBe(2);
   });
 
+  test("does not collide sentinel cursor or literal 'null' with null cursor in outbox cache", async () => {
+    const sentinelCursor = `${String.fromCharCode(1)}null`;
+    const deliveredByReceiver = { crafted: [], literalNull: [], real: [] };
+    const outboxCalls = [];
+    const runtime = fakeRuntime({
+      "a-crafted courier/inbox": (body) => {
+        if (body.op === "wants") {
+          return { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: sentinelCursor }] } };
+        }
+        deliveredByReceiver.crafted.push(...body.items.map((it) => it.id));
+        return { success: true, data: { courier: 1, saved: body.items.length, moved: true } };
+      },
+      "b-literal-null courier/inbox": (body) => {
+        if (body.op === "wants") {
+          return { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: "null" }] } };
+        }
+        deliveredByReceiver.literalNull.push(...body.items.map((it) => it.id));
+        return { success: true, data: { courier: 1, saved: body.items.length, moved: true } };
+      },
+      "c-real courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "shop", topic: "order.shipped" }],
+        deliver: async ({ items }) => {
+          deliveredByReceiver.real.push(...items.map((it) => it.id));
+          return items.length;
+        },
+      }), countedKv()),
+      "shop courier/outbox": (body) => {
+        outboxCalls.push(body.after);
+        if (body.after === sentinelCursor) {
+          return { success: false, error: { code: "BAD_CURSOR", message: "bad cursor" } };
+        }
+        if (body.after === "null") {
+          return { success: true, data: { courier: 1, items: [item("lit-1")], next: "lit-next", more: false } };
+        }
+        expect(body.after).toBeNull();
+        return { success: true, data: { courier: 1, items: [item("real-1")], next: "1", more: false } };
+      },
+    });
+
+    const report = await runCourier(runtime);
+    expect(outboxCalls).toEqual([sentinelCursor, "null", null]);
+    expect(deliveredByReceiver).toEqual({
+      crafted: [],
+      literalNull: ["lit-1"],
+      real: ["real-1"],
+    });
+    expect(report).toMatchObject({
+      receivers: 3,
+      handoffs: 2,
+      delivered: 2,
+      problems: [{ plugin: "shop", code: "BAD_CURSOR", route: "courier/outbox", topic: "order.shipped" }],
+    });
+  });
+
+  test("does not collide NUL-containing sender/topic pairs across outbox cache, unknownTopics, readWants, normalizeWants, or explicitPairs", async () => {
+    const NUL = String.fromCharCode(0);
+    const SOH = String.fromCharCode(1);
+    const senderAB = `a${NUL}b`;
+    const topicBC = `b${NUL}c`;
+    const craftedTopic = `order.shipped${NUL}${SOH}null`;
+    const delivered = [];
+    const seenOutboxPolls = [];
+    const runtime = fakeRuntime({
+      // readWants deduping (`seen`) and explicitPairs must distinguish (senderAB, "c") from ("a", topicBC),
+      // and outbox cache + unknownTopics must distinguish embedded control-byte combinations.
+      "a-crafted courier/inbox": (body) => {
+        if (body.op === "wants") {
+          return {
+            success: true,
+            data: {
+              courier: 1,
+              wants: [
+                { from: "a", topic: topicBC, after: null },
+                { from: senderAB, topic: "c", after: null },
+                { from: "shop", topic: craftedTopic, after: "x" },
+                { from: "shop", topic: "order.shipped", after: null },
+              ],
+            },
+          };
+        }
+        delivered.push({ from: body.from, topic: body.topic, ids: body.items.map((it) => it.id) });
+        return { success: true, data: { courier: 1, saved: body.items.length, moved: true } };
+      },
+      "b-real courier/inbox": wrapDoor(inboxDoor({
+        wants: [
+          { from: senderAB, topic: "c" },
+          { from: "a", topic: topicBC },
+          { from: "shop", topic: "order.shipped" },
+        ],
+        deliver: async ({ from, topic, items }) => {
+          delivered.push({ from: `b:${from}`, topic, ids: items.map((it) => it.id) });
+          return items.length;
+        },
+      }), countedKv()),
+      "a courier/outbox": (body) => {
+        seenOutboxPolls.push({ plugin: "a", topic: body.topic, after: body.after });
+        return { success: false, error: { code: "UNKNOWN_TOPIC" } };
+      },
+      [`${senderAB} courier/outbox`]: (body) => {
+        seenOutboxPolls.push({ plugin: senderAB, topic: body.topic, after: body.after });
+        return { success: true, data: { courier: 1, items: [item("ab-1")], next: "1", more: false } };
+      },
+      "shop courier/outbox": (body) => {
+        seenOutboxPolls.push({ plugin: "shop", topic: body.topic, after: body.after });
+        if (body.topic === craftedTopic) {
+          return { success: false, error: { code: "UNKNOWN_TOPIC" } };
+        }
+        expect(body.topic).toBe("order.shipped");
+        expect(body.after).toBeNull();
+        return { success: true, data: { courier: 1, items: [item("real-ship")], next: "1", more: false } };
+      },
+    });
+
+    const report = await runCourier(runtime);
+    expect(report).toMatchObject({
+      receivers: 2,
+      handoffs: 4,
+      delivered: 4,
+      unfinished: false,
+    });
+    // ("a", topicBC) and ("shop", craftedTopic) each fail once (cached in unknownTopics on b-real's pass);
+    // (senderAB, "c") and ("shop", "order.shipped") each poll once and share their batch across both receivers.
+    expect(seenOutboxPolls).toEqual([
+      { plugin: "a", topic: topicBC, after: null },
+      { plugin: senderAB, topic: "c", after: null },
+      { plugin: "shop", topic: craftedTopic, after: "x" },
+      { plugin: "shop", topic: "order.shipped", after: null },
+    ]);
+    expect(report.problems).toEqual([
+      { plugin: "a", code: "UNKNOWN_TOPIC", route: "courier/outbox", topic: topicBC },
+      { plugin: "a", code: "UNKNOWN_TOPIC", route: "courier/outbox", topic: topicBC },
+      { plugin: "shop", code: "UNKNOWN_TOPIC", route: "courier/outbox", topic: craftedTopic },
+    ]);
+    expect(delivered).toEqual([
+      { from: `b:${senderAB}`, topic: "c", ids: ["ab-1"] },
+      { from: senderAB, topic: "c", ids: ["ab-1"] },
+      { from: "b:shop", topic: "order.shipped", ids: ["real-ship"] },
+      { from: "shop", topic: "order.shipped", ids: ["real-ship"] },
+    ]);
+  });
+
+  test("explicitPairs does not skip a NUL-containing sender on wildcard topic", async () => {
+    const NUL = String.fromCharCode(0);
+    const senderAB = `a${NUL}b`;
+    const topicBC = `b${NUL}c`;
+    const delivered = [];
+    const runtime = fakeRuntime({
+      "inbox courier/inbox": (body) => {
+        if (body.op === "wants") {
+          return {
+            success: true,
+            data: {
+              courier: 1,
+              wants: [
+                { from: "a", topic: topicBC, after: null },
+                { from: "*", topic: "c", after: null },
+              ],
+            },
+          };
+        }
+        delivered.push({ from: body.from, topic: body.topic, ids: body.items.map((it) => it.id) });
+        return { success: true, data: { courier: 1, saved: body.items.length, moved: true } };
+      },
+      "a courier/outbox": (body) => {
+        if (body.topic === topicBC) {
+          return { success: true, data: { courier: 1, items: [item("explicit-1")], next: "1", more: false } };
+        }
+        return { success: false, error: { code: "UNKNOWN_TOPIC" } };
+      },
+      [`${senderAB} courier/outbox`]: (body) => {
+        if (body.topic === "c") {
+          return { success: true, data: { courier: 1, items: [item("wild-1")], next: "1", more: false } };
+        }
+        return { success: false, error: { code: "UNKNOWN_TOPIC" } };
+      },
+    });
+
+    const report = await runCourier(runtime);
+    expect(report).toMatchObject({ receivers: 1, handoffs: 2, delivered: 2, problems: [] });
+    expect(delivered).toEqual([
+      { from: "a", topic: topicBC, ids: ["explicit-1"] },
+      { from: senderAB, topic: "c", ids: ["wild-1"] },
+    ]);
+  });
+
+  test("courierKick does not coalesce NUL-containing (from, topic) pairs", async () => {
+    const NUL = String.fromCharCode(0);
+    const senderAB = `a${NUL}b`;
+    const topicBC = `b${NUL}c`;
+    const polled = [];
+    const runtime = fakeRuntime({
+      [`${senderAB} courier/outbox`]: (body) => {
+        polled.push({ sender: senderAB, topic: body.topic });
+        return { success: true, data: { courier: 1, items: [], next: null, more: false } };
+      },
+      "a courier/outbox": (body) => {
+        polled.push({ sender: "a", topic: body.topic });
+        return { success: true, data: { courier: 1, items: [], next: null, more: false } };
+      },
+      "inbox courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: senderAB, topic: "c" }, { from: "a", topic: topicBC }],
+        deliver: async ({ items }) => items.length,
+      }), countedKv()),
+    });
+    const withEmDashRuntime = async (fn) => fn(runtime);
+    const p1 = courierKick({ from: senderAB, topic: "c", withEmDashRuntime });
+    const p2 = courierKick({ from: "a", topic: topicBC, withEmDashRuntime });
+    expect(p1).not.toBe(p2);
+    await Promise.all([p1, p2]);
+    expect(polled).toEqual([
+      { sender: senderAB, topic: "c" },
+      { sender: "a", topic: topicBC },
+    ]);
+  });
+
   test("round-robins one batch per lane per pass so a backlogged receiver cannot starve later plugins or their lastVisit", async () => {
     const aStore = countedKv();
     const zStore = countedKv();

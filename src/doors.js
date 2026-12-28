@@ -123,12 +123,17 @@ function nextLaneRevision(prev) {
 function normalizeWants(list) {
   if (!Array.isArray(list)) return [];
   const out = [];
-  const seen = new Set();
+  const seen = new Map();
   for (const want of list) {
     if (!isRecord(want) || typeof want.from !== "string" || !want.from || typeof want.topic !== "string" || !want.topic) continue;
-    const key = `${want.from}\u0000${want.topic}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    let topics = seen.get(want.from);
+    if (!topics) {
+      topics = new Set();
+      seen.set(want.from, topics);
+    } else if (topics.has(want.topic)) {
+      continue;
+    }
+    topics.add(want.topic);
     out.push({ from: want.from, topic: want.topic, limit: itemLimit(want.limit) });
     if (out.length >= MAX_WANTS) break;
   }
