@@ -64,11 +64,16 @@ function sanitizeErrorSummary(error) {
     .replace(/\s+/g, " ")
     .replace(/:\/\/[^/\s@]+@/g, "://[redacted]@")
     .replace(/(:\/\/[^\s?#]+)\?[^\s#]+/g, "$1?[redacted]")
-    .replace(/\bAuthorization\s*:\s*(?:[A-Za-z0-9._~+/=-]+\s+)?[^\s,;]+/gi, "Authorization: [redacted]")
+    .replace(/\b(Authorization)\s*:\s*(?:[A-Za-z0-9._~+/=-]+\s+)?[^\s,;]+/gi, "$1: [redacted]")
     .replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]")
     .replace(
-      /([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|passwd|pwd|auth|cookie|session|credential|signature))(["']?\s*[:=]\s*["']?)[^\s,;'"&}]+/gi,
-      "$1$2[redacted]",
+      /([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|passwd|pwd|auth|cookie|session|credential|signature))(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\s,;'"&}]+)/gi,
+      (match, key, sep) => {
+        const value = match.slice(key.length + sep.length);
+        if (value.startsWith('"')) return `${key}${sep}"[redacted]"`;
+        if (value.startsWith("'")) return `${key}${sep}'[redacted]'`;
+        return `${key}${sep}[redacted]`;
+      },
     )
     .replace(/\b[^\s@:/[\]]+@[^\s@]+\.[^\s@]+\b/g, "[redacted]")
     .trim();

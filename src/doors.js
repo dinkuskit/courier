@@ -276,7 +276,9 @@ export function inboxDoor({ wants, deliver }) {
       const list = normalizeWants(typeof wants === "function" ? await wants(ctx) : wants);
       const loaded = await loadState(ctx, list, false);
       const { state } = loaded;
-      if (input.kick === true) {
+      if (input.readOnly === true) {
+        // Strictly read-only inspection: never write `courier:state` or migrate legacy KV.
+      } else if (input.kick === true) {
         if (loaded.migrated && (state.lastVisit !== null || Object.keys(state.after).length > 0)) {
           await ctx.kv.compareAndSet(INBOX_STATE_KEY, loaded.revision, state);
         }

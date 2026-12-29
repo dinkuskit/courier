@@ -2,8 +2,10 @@
 
 Status: the owner approved on 22 Nov 2026 (`courier-doors-20261122`,
 `courier-limits-20261122`, `courier-install-20261122`), 23 Nov 2026
-(`courier-registry-sender-slug-20261123`), and 2 Dec 2026
-(`courier-budget-fairness-kick-20261202`). The rule this
+(`courier-registry-sender-slug-20261123`), 2 Dec 2026
+(`courier-budget-fairness-kick-20261202`), and 29 Dec 2026
+(`courier-node-runner-and-health-20261229`, superseding
+`courier-install-20261122`). The rule this
 follows was locked on 22 Nov 2026 as `plugin-communication-rule-20261122` in
 [dinkuskit/dinkuskit](https://github.com/dinkuskit/dinkuskit/blob/main/docs/plugin-communication.md).
 
@@ -144,7 +146,9 @@ at a time:
   writes** per inbox (refreshing `lastVisit` every 4 minutes inside the
   5-minute `late` window, and migrating legacy `courier:after:*` keys once on
   upgrade). Targeted kicks (`kick: true`) do not write `lastVisit`, so a
-  missing 60-second timer still surfaces as `"missing"`.
+  missing 60-second timer still surfaces as `"missing"`. Read-only health
+  inspection (`readOnly: true`) performs no KV writes at all, including
+  skipping legacy migration.
 
 When `sender` is `null` and `after` is a bookmark, the courier adopts that
 bookmark before it asks for news. The adoption delivery is empty, and `next`

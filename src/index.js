@@ -537,7 +537,7 @@ export async function inspectCourierHealth(runtime, options = {}) {
   const senders = new Set(outboxes);
   const registrySlugs = outboxes.length > 0 ? await readRegistrySlugs(runtime) : new Map();
   const names = nameSenders(senders, registrySlugs);
-  const wantsBody = JSON.stringify({ courier: COURIER_VERSION, op: "wants", kick: true });
+  const wantsBody = JSON.stringify({ courier: COURIER_VERSION, op: "wants", kick: true, readOnly: true });
   const slots = [];
 
   for (const receiver of inboxes) {

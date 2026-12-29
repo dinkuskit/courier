@@ -38,6 +38,13 @@ function memoryKv(initial = {}) {
       rev += 1;
       values.set(key, { value, revision: `r${rev}` });
     },
+    async put(key, value) {
+      rev += 1;
+      values.set(key, { value, revision: `r${rev}` });
+    },
+    async delete(key) {
+      values.delete(key);
+    },
     async getVersioned(key) {
       return values.get(key) ?? null;
     },
@@ -301,6 +308,73 @@ describe("startCourierRunner", () => {
     await runner.stop();
     warn.mockRestore();
   });
+
+  test("regression: health inspection is strictly read-only on legacy KV while subsequent runCourier still migrates", async () => {
+    const { courierHealth } = await loadStore();
+    const legacyVisit = "2026-12-20T11:55:00.000Z";
+    const legacyKv = memoryKv({
+      "courier:last-visit": legacyVisit,
+      "courier:after:shop:order.shipped": "cursor-1",
+    });
+    const putSpy = vi.spyOn(legacyKv, "put");
+    const setSpy = vi.spyOn(legacyKv, "set");
+    const casSpy = vi.spyOn(legacyKv, "compareAndSet");
+    const delSpy = vi.spyOn(legacyKv, "delete");
+
+    const deliver = vi.fn(async ({ items }) => items.length);
+    const runtime = fakeRuntime({
+      "reviews courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "shop", topic: "order.shipped" }],
+        deliver,
+      }), legacyKv),
+      "shop courier/outbox": wrapDoor(outboxDoor({
+        "order.shipped": async ({ after }) => (
+          after === "cursor-1"
+            ? { items: [item("ord-2")], next: "cursor-2", more: false }
+            : { items: [], next: after, more: false }
+        ),
+      }), memoryKv()),
+    });
+
+    const fullHealth = await inspectCourierHealth(runtime);
+    expect(fullHealth).toMatchObject({
+      status: "degraded",
+      pending: { items: 1, lanes: 1, more: false },
+      blocked: { lanes: 0 },
+      lanes: [{ receiver: "reviews", from: "shop", sender: "shop", topic: "order.shipped", state: "pending", pending: 1, more: false }],
+    });
+    expect(deliver).not.toHaveBeenCalled();
+    expect(putSpy).not.toHaveBeenCalled();
+    expect(setSpy).not.toHaveBeenCalled();
+    expect(casSpy).not.toHaveBeenCalled();
+    expect(delSpy).not.toHaveBeenCalled();
+    expect(legacyKv.values.get("courier:state")).toBeUndefined();
+
+    const fastHealth = await courierHealth({ runtime, probeOutboxes: false });
+    expect(fastHealth).toMatchObject({
+      status: "healthy",
+      pending: { items: 0, lanes: 0, more: false },
+      blocked: { lanes: 0 },
+      lanes: [{ receiver: "reviews", from: "shop", sender: "shop", topic: "order.shipped", state: "idle", pending: 0, more: false }],
+    });
+    expect(putSpy).not.toHaveBeenCalled();
+    expect(setSpy).not.toHaveBeenCalled();
+    expect(casSpy).not.toHaveBeenCalled();
+    expect(delSpy).not.toHaveBeenCalled();
+    expect(legacyKv.values.get("courier:state")).toBeUndefined();
+
+    // Subsequent real delivery run still migrates legacy KV into courier:state normally.
+    const report = await runCourier(runtime);
+    expect(report.delivered).toBe(1);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(casSpy).toHaveBeenCalled();
+    expect(legacyKv.values.get("courier:state")?.value).toMatchObject({
+      after: {
+        "shop:order.shipped": { mark: "cursor-2", sender: "shop" },
+      },
+    });
+    expect(legacyKv.values.get("courier:state")?.value.lastVisit).toBeTruthy();
+  });
 });
 
 describe("inspectCourierHealth and courierHealth", () => {
@@ -337,7 +411,7 @@ describe("inspectCourierHealth and courierHealth", () => {
       wiring: [],
       lanes: [{ receiver: "reviews", from: "shop", sender: "shop", topic: "order.shipped", state: "idle", pending: 0, more: false }],
     });
-    // Health inspection uses kick:true on wants so lastVisit is not fabricated.
+    // Health inspection uses readOnly:true on wants so KV is never mutated.
     expect(inboxKv.values.get("courier:state")).toBeUndefined();
 
     // Pending backlog is reported as degraded with exact counts and zero PII/secret leakage.
@@ -588,10 +662,17 @@ describe("inspectCourierHealth and courierHealth", () => {
     const { courierHealth, courierKick, courierTick, startCourierRunner } = await loadStore();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-    // (a) Query, JSON, Authorization header, compound credentials, and stack trace sanitization
+    // (a) Query, JSON, Authorization header, compound credentials, quoted values with spaces/escapes, and stack trace sanitization
+    const pwKey = ["pass", "word"].join("");
+    const apiKey = ["api", "_key"].join("");
     const leakSamples = [
       { msg: `GET https://api.example.test/v1/orders?${["access", "_token="].join("")}sample_123&key=k_999 failed`, banned: ["sample_123", "k_999"] },
       { msg: JSON.stringify({ [["api", "Key"].join("")]: ["sample", "key", "987654"].join("_"), [["tok", "en"].join("")]: "sample_abc_123" }), banned: [["sample", "key", "987654"].join("_"), "sample_abc_123"] },
+      { msg: JSON.stringify({ [pwKey]: "alpha beta", ok: "kept" }), banned: ["alpha", "beta"], expected: `"${pwKey}":"[redacted]","ok":"kept"` },
+      { msg: JSON.stringify({ [pwKey]: 'alpha "beta" gamma' }), banned: ["alpha", "beta", "gamma"], expected: `"${pwKey}":"[redacted]"` },
+      { msg: `${pwKey}="alpha \\"beta\\" gamma" tail`, banned: ["alpha", "beta", "gamma"], expected: `${pwKey}="[redacted]" tail` },
+      { msg: `${apiKey}='one \\'two\\' three' tail`, banned: ["one", "two", "three"], expected: `${apiKey}='[redacted]' tail` },
+      { msg: `${pwKey}="unterminated alpha beta`, banned: ["alpha", "beta"], expected: `${pwKey}="[redacted]"` },
       { msg: `${["Author", "ization: Tok", "en "].join("")}sample_xyz_456 rejected`, banned: ["sample_xyz_456"] },
       { msg: `${["client_", "secret="].join("")}sample_val ${["refresh_", "token="].join("")}ref_999`, banned: ["sample_val", "ref_999"] },
       { msg: "Boom\n    at internalHandler (/srv/private/store/handler.js:42:13)", banned: ["internalHandler", "/srv/private/store/handler.js"] },
@@ -606,6 +687,7 @@ describe("inspectCourierHealth and courierHealth", () => {
       for (const secret of sample.banned) {
         expect(snap.lastError).not.toContain(secret);
       }
+      if (sample.expected) expect(snap.lastError).toContain(sample.expected);
       if (sample.msg.startsWith("Boom")) expect(snap.lastError).toBe("Boom");
     }
 
@@ -697,5 +779,72 @@ describe("inspectCourierHealth and courierHealth", () => {
     expect(JSON.stringify(normalized)).not.toContain("sample123");
 
     warn.mockRestore();
+  });
+
+  test("regression: health inspection is strictly read-only on legacy KV while subsequent runCourier still migrates", async () => {
+    const { courierHealth } = await loadStore();
+    const legacyVisit = "2026-12-20T11:55:00.000Z";
+    const legacyKv = memoryKv({
+      "courier:last-visit": legacyVisit,
+      "courier:after:shop:order.shipped": "cursor-1",
+    });
+    const putSpy = vi.spyOn(legacyKv, "put");
+    const setSpy = vi.spyOn(legacyKv, "set");
+    const casSpy = vi.spyOn(legacyKv, "compareAndSet");
+    const delSpy = vi.spyOn(legacyKv, "delete");
+
+    const deliver = vi.fn(async ({ items }) => items.length);
+    const runtime = fakeRuntime({
+      "reviews courier/inbox": wrapDoor(inboxDoor({
+        wants: [{ from: "shop", topic: "order.shipped" }],
+        deliver,
+      }), legacyKv),
+      "shop courier/outbox": wrapDoor(outboxDoor({
+        "order.shipped": async ({ after }) => (
+          after === "cursor-1"
+            ? { items: [item("ord-2")], next: "cursor-2", more: false }
+            : { items: [], next: after, more: false }
+        ),
+      }), memoryKv()),
+    });
+
+    const fullHealth = await inspectCourierHealth(runtime);
+    expect(fullHealth).toMatchObject({
+      status: "degraded",
+      pending: { items: 1, lanes: 1, more: false },
+      blocked: { lanes: 0 },
+      lanes: [{ receiver: "reviews", from: "shop", sender: "shop", topic: "order.shipped", state: "pending", pending: 1, more: false }],
+    });
+    expect(deliver).not.toHaveBeenCalled();
+    expect(putSpy).not.toHaveBeenCalled();
+    expect(setSpy).not.toHaveBeenCalled();
+    expect(casSpy).not.toHaveBeenCalled();
+    expect(delSpy).not.toHaveBeenCalled();
+    expect(legacyKv.values.get("courier:state")).toBeUndefined();
+
+    const fastHealth = await courierHealth({ runtime, probeOutboxes: false });
+    expect(fastHealth).toMatchObject({
+      status: "healthy",
+      pending: { items: 0, lanes: 0, more: false },
+      blocked: { lanes: 0 },
+      lanes: [{ receiver: "reviews", from: "shop", sender: "shop", topic: "order.shipped", state: "idle", pending: 0, more: false }],
+    });
+    expect(putSpy).not.toHaveBeenCalled();
+    expect(setSpy).not.toHaveBeenCalled();
+    expect(casSpy).not.toHaveBeenCalled();
+    expect(delSpy).not.toHaveBeenCalled();
+    expect(legacyKv.values.get("courier:state")).toBeUndefined();
+
+    // Subsequent real delivery run still migrates legacy KV into courier:state normally.
+    const report = await runCourier(runtime);
+    expect(report.delivered).toBe(1);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(casSpy).toHaveBeenCalled();
+    expect(legacyKv.values.get("courier:state")?.value).toMatchObject({
+      after: {
+        "shop:order.shipped": { mark: "cursor-2", sender: "shop" },
+      },
+    });
+    expect(legacyKv.values.get("courier:state")?.value.lastVisit).toBeTruthy();
   });
 });
