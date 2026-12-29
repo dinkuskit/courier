@@ -1024,18 +1024,128 @@ describe("review regressions: prefix-ack cursor validation, ceiling enforcement,
     expect(report).toMatchObject({ receivers: 1, handoffs: 7, delivered: 7, unfinished: false, problems: [] });
     expect(deliveredIds).toEqual(allEvents.map((e) => e.id));
     expect(bookmark).toBe("7");
-    // First page asked limit: 4 -> OVERSIZED_BATCH halved 4 -> 2 -> 1 -> subsequent fetches asked limit: 1 directly!
+    // Compliant sender: 4 -> OVERSIZED_BATCH discards batch and refetches 2 -> OVERSIZED_BATCH refetches 1 -> every item advances cursor!
     expect(outboxRequests).toEqual([
       { after: "0", limit: 4 },
+      { after: "0", limit: 2 },
+      { after: "0", limit: 1 },
+      { after: "1", limit: 1 },
+      { after: "2", limit: 1 },
+      { after: "3", limit: 1 },
       { after: "4", limit: 1 },
       { after: "5", limit: 1 },
       { after: "6", limit: 1 },
     ]);
-    // Subsequent pages ("4" -> "5" -> "6" -> "7") arrived as unsplit cursor-bearing 1-item deliveries.
-    expect(deliverEnvelopes.slice(-3)).toEqual([
+    // All 7 accepted deliveries arrived as unsplit cursor-bearing 1-item pages with zero pinned next === after chunks.
+    expect(deliverEnvelopes).toEqual([
+      { count: 4, after: "0", next: "4", part: undefined },
+      { count: 2, after: "0", next: "2", part: undefined },
+      { count: 1, after: "0", next: "1", part: undefined },
+      { count: 1, after: "1", next: "2", part: undefined },
+      { count: 1, after: "2", next: "3", part: undefined },
+      { count: 1, after: "3", next: "4", part: undefined },
       { count: 1, after: "4", next: "5", part: undefined },
       { count: 1, after: "5", next: "6", part: undefined },
       { count: 1, after: "6", next: "7", part: undefined },
+    ]);
+  });
+
+  test("OVERSIZED_BATCH recovery on legacy inbox refetches limit: 1 cursor-bearing pages so transient failure on item 2 leaves bookmark at 1 and next run delivers items 2 & 3 without replaying item 1", async () => {
+    const allEvents = [item("ord-1"), item("ord-2"), item("ord-3")];
+    const outboxRequests = [];
+    const deliveredHistory = [];
+    const savedIds = [];
+    let bookmark = "0";
+    let failItem2Once = true;
+
+    const runtime = fakeRuntime({
+      // Legacy inbox (no ackProtocol: 1): rejects >1 items with OVERSIZED_BATCH, advances bookmark on moved, and fails item 2 once.
+      "legacy-email courier/inbox": (body) => {
+        if (body.op === "wants") {
+          return {
+            success: true,
+            data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: bookmark, limit: 10 }] },
+          };
+        }
+        deliveredHistory.push({
+          ids: body.items.map((x) => x.id),
+          after: body.after,
+          next: body.next,
+          part: body.part,
+        });
+        if (body.items.length > 1) {
+          return { success: false, error: { code: "OVERSIZED_BATCH", message: "OVERSIZED_BATCH: max 1 item" } };
+        }
+        if (failItem2Once && body.items[0].id === "ord-2") {
+          failItem2Once = false;
+          return { success: false, error: { code: "DELIVERY_FAILED", message: "DELIVERY_FAILED: Transient 503 on ord-2" } };
+        }
+        let saved = 0;
+        for (const it of body.items) {
+          if (!savedIds.includes(it.id)) {
+            savedIds.push(it.id);
+            saved += 1;
+          }
+        }
+        const moved = body.next !== null && body.next !== body.after;
+        if (moved) bookmark = body.next;
+        return { success: true, data: { courier: 1, saved, moved } };
+      },
+      "shop courier/outbox": (body) => {
+        outboxRequests.push({ after: body.after, limit: body.limit });
+        const start = Number(body.after ?? "0");
+        const slice = allEvents.slice(start, start + body.limit);
+        const next = String(start + slice.length);
+        const more = start + slice.length < allEvents.length;
+        return { success: true, data: { courier: 1, items: slice, next, more } };
+      },
+    });
+
+    // Run 1: sender returns 3 items -> OVERSIZED_BATCH -> courier discards pendingBatch & refetches limit: 1 ->
+    // item 1 advances cursor "0" -> "1" -> item 2 transiently fails leaving bookmark cleanly at "1".
+    const run1 = await runCourier(runtime);
+    expect(run1).toMatchObject({
+      receivers: 1,
+      handoffs: 1,
+      delivered: 1,
+      unfinished: true,
+      problems: [{ plugin: "legacy-email", code: "DELIVERY_FAILED", route: "courier/inbox", from: "shop", topic: "order.shipped" }],
+    });
+    expect(bookmark).toBe("1");
+    expect(savedIds).toEqual(["ord-1"]);
+    expect(outboxRequests).toEqual([
+      { after: "0", limit: 3 },
+      { after: "0", limit: 1 },
+      { after: "1", limit: 1 },
+    ]);
+    expect(deliveredHistory).toEqual([
+      { ids: ["ord-1", "ord-2", "ord-3"], after: "0", next: "3", part: undefined },
+      { ids: ["ord-1"], after: "0", next: "1", part: undefined },
+      { ids: ["ord-2"], after: "1", next: "2", part: undefined },
+    ]);
+
+    // Run 2: starts cleanly at bookmark "1", never replays ord-1, and delivers ord-2 & ord-3 with advancing cursors.
+    outboxRequests.length = 0;
+    deliveredHistory.length = 0;
+    const run2 = await runCourier(runtime);
+    expect(run2).toMatchObject({
+      receivers: 1,
+      handoffs: 2,
+      delivered: 2,
+      unfinished: false,
+      problems: [],
+    });
+    expect(bookmark).toBe("3");
+    expect(savedIds).toEqual(["ord-1", "ord-2", "ord-3"]);
+    expect(outboxRequests).toEqual([
+      { after: "1", limit: 3 },
+      { after: "1", limit: 1 },
+      { after: "2", limit: 1 },
+    ]);
+    expect(deliveredHistory).toEqual([
+      { ids: ["ord-2", "ord-3"], after: "1", next: "3", part: undefined },
+      { ids: ["ord-2"], after: "1", next: "2", part: undefined },
+      { ids: ["ord-3"], after: "2", next: "3", part: undefined },
     ]);
   });
 });

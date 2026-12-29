@@ -931,6 +931,7 @@ export async function runCourier(runtime, options = {}) {
           offset: 0,
           chunkSize: Math.max(1, Math.min(sub.deliverLimit, batch.items.length)),
           sentParts: 0,
+          senderIgnoredLimit: batch.items.length > sub.deliverLimit,
         };
       }
 
@@ -969,8 +970,13 @@ export async function runCourier(runtime, options = {}) {
       if (!given.ok) {
         if (OVERSIZED_ERROR_CODES.has(given.code) && chunk.length > 1) {
           const nextSize = Math.max(1, Math.floor(chunk.length / 2));
-          pending.chunkSize = nextSize;
           sub.deliverLimit = Math.max(1, Math.min(sub.deliverLimit, nextSize));
+          if (pending.offset === 0 && !pending.senderIgnoredLimit) {
+            // Discard the oversized batch so the next turn refetches a smaller cursor-bearing page directly from the outbox.
+            sub.pendingBatch = null;
+          } else {
+            pending.chunkSize = nextSize;
+          }
           slot.senders.unshift(sub);
           queue.push(slot);
           break;
@@ -1046,8 +1052,12 @@ export async function runCourier(runtime, options = {}) {
               } else {
                 if (consumed === 0) {
                   const nextSize = hintedMax ? Math.max(1, Math.min(hintedMax, chunk.length - 1)) : Math.max(1, Math.floor(chunk.length / 2));
-                  pending.chunkSize = nextSize;
                   sub.deliverLimit = Math.max(1, Math.min(sub.deliverLimit, nextSize));
+                  if (pending.offset === 0 && !pending.senderIgnoredLimit) {
+                    sub.pendingBatch = null;
+                  } else {
+                    pending.chunkSize = nextSize;
+                  }
                 } else if (hintedMax) {
                   const nextLimit = Math.max(1, Math.min(sub.deliverLimit, hintedMax));
                   pending.chunkSize = Math.min(nextLimit, remaining);
@@ -1082,8 +1092,12 @@ export async function runCourier(runtime, options = {}) {
         } else if (explicitOversized) {
           if (chunk.length > 1) {
             const nextSize = hintedMax ? Math.max(1, Math.min(hintedMax, chunk.length - 1)) : Math.max(1, Math.floor(chunk.length / 2));
-            pending.chunkSize = nextSize;
             sub.deliverLimit = Math.max(1, Math.min(sub.deliverLimit, nextSize));
+            if (pending.offset === 0 && !pending.senderIgnoredLimit) {
+              sub.pendingBatch = null;
+            } else {
+              pending.chunkSize = nextSize;
+            }
             slot.senders.unshift(sub);
           } else {
             sub.deliverLimit = 1;

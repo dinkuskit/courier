@@ -5,7 +5,7 @@ Status: the owner approved on 22 Nov 2026 (`courier-doors-20261122`,
 (`courier-registry-sender-slug-20261123`), 2 Dec 2026
 (`courier-budget-fairness-kick-20261202`), and 29 Dec 2026
 (`courier-node-runner-and-health-20261229`, superseding
-`courier-install-20261122`). The rule this
+`courier-install-20261122`, and `courier-pre-split-and-oversized-recovery-20261229`). The rule this
 follows was locked on 22 Nov 2026 as `plugin-communication-rule-20261122` in
 [dinkuskit/dinkuskit](https://github.com/dinkuskit/dinkuskit/blob/main/docs/plugin-communication.md).
 
@@ -249,12 +249,15 @@ answers `{ "courier": 1, "saved": 1, "moved": true, "revision": "9d02" }`.
     the lane immediately (`unfinished: true`) without advancing or skipping items.
   - When a receiver rejects an envelope with `OVERSIZED_BATCH` (or another
     oversized code, `{ "moved": false, "rejected": true, "maxBatchSize": N }`,
-    or `ackProtocol: 1` `consumedCount: 0`), the courier halves the chunk size
-    (or uses `maxBatchSize`, down to `1`), shrinks the lane's adaptive `outbox`
-    request `limit` so subsequent outbox fetches ask the sender for
-    cursor-bearing smaller pages directly, and retries the unconsumed suffix in
-    causal order. Rejecting a 1-item envelope stops cleanly with
-    `unfinished: true` and records the problem.
+    or `ackProtocol: 1` `consumedCount: 0`), the courier halves the lane's
+    adaptive `outbox` request `limit` (or uses `maxBatchSize`, down to `1`).
+    When nothing from the batch has been consumed yet and the sender respects
+    `limit`, the courier discards the oversized batch and immediately refetches
+    a smaller cursor-bearing page directly from `courier/outbox` so each
+    accepted page advances the bookmark cleanly; it falls back to in-memory
+    chunking only when a sender ignores `limit` or after an `ackProtocol: 1`
+    prefix has already been consumed. Rejecting a 1-item envelope stops cleanly
+    with `unfinished: true` and records the problem.
 - Before calling `deliver`, the door verifies that `(from, topic)` matches its
   declared `wants` (`UNWANTED_TOPIC` if not), that its current bookmark matches
   `after` (or `after === null` on a sender rebind), and that its per-lane
