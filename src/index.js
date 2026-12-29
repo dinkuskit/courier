@@ -24,6 +24,10 @@
 export const COURIER_VERSION = 1;
 export const OUTBOX_ROUTE = "courier/outbox";
 export const INBOX_ROUTE = "courier/inbox";
+/** Safe default outgoing delivery envelope cap so downstream 30-call receivers never overflow during mixed-version rollout. */
+export const SAFE_DEFAULT_DELIVER_ITEMS = 3;
+/** Capabilities advertised on `wants` so receivers can verify sender pre-splitting readiness. */
+export const COURIER_CAPABILITIES = Object.freeze(["pre-split-v1", "ack-prefix-v1"]);
 
 /** The default limits of one run. */
 export const DEFAULT_LIMITS = Object.freeze({
@@ -49,8 +53,73 @@ const ORIGIN = "http://courier.internal";
 const MAX_REVISION_LENGTH = 128;
 /** The id EmDash derives for a Registry plugin (`REGISTRY_PLUGIN_ID_PATTERN` in emdash). It is a hash, so it does not say which plugin it is. */
 const REGISTRY_ID = /^r_[a-z2-7]{16}$/;
+const OVERSIZED_ERROR_CODES = new Set([
+  "OVERSIZED_BATCH",
+  "BATCH_TOO_LARGE",
+  "PAYLOAD_TOO_LARGE",
+  "TOO_MANY_ITEMS",
+  "BAD_BATCH",
+]);
 const encoder = new TextEncoder();
 const JSON_HEADERS = new Headers({ "Content-Type": "application/json" });
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/** Synchronous pure-JS SHA-256 hex digest for deterministic delivery idempotency IDs across Node and Workers. */
+function sha256Hex(text) {
+  const bytes = encoder.encode(text);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  const h = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, hh] = h;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (hh + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      hh = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+    h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
+  }
+  let out = "";
+  for (let i = 0; i < 8; i += 1) out += h[i].toString(16).padStart(8, "0");
+  return out;
+}
+
+function makeDeliveryId(receiver, senderId, deliverFrom, topic, after, next, itemIds) {
+  return sha256Hex(JSON.stringify([COURIER_VERSION, receiver, senderId, deliverFrom, topic, after, next, itemIds]));
+}
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -197,9 +266,14 @@ function readWants(data, limits, now) {
     if (!isBookmark(after, limits)) continue;
     const asked = Number.isInteger(want.limit) ? want.limit : limits.itemsPerHandoff;
     const limit = Math.min(Math.max(asked, 1), limits.maxItemsPerHandoff);
+    const hasDeclaredMax = Number.isInteger(want.maxBatchSize) && want.maxBatchSize > 0;
+    const declaredMax = hasDeclaredMax ? Math.min(want.maxBatchSize, limits.maxItemsPerHandoff) : null;
+    const deliverCap = declaredMax !== null
+      ? Math.min(limit, declaredMax, limits.deliverItemsPerHandoff ?? limits.maxItemsPerHandoff)
+      : Math.min(limit, SAFE_DEFAULT_DELIVER_ITEMS, limits.deliverItemsPerHandoff ?? SAFE_DEFAULT_DELIVER_ITEMS);
     if (!addPair(seen, want.from, want.topic)) continue;
 
-    const entry = { from: want.from, topic: want.topic, after, limit };
+    const entry = { from: want.from, topic: want.topic, after, limit, deliverLimit: Math.max(1, deliverCap) };
     if (want.from === "*") {
       entry.cursors = readSenders(want.cursors, limits, isBookmark);
       // Undefined when the receiver keeps no revisions, so its deliveries carry none.
@@ -219,24 +293,25 @@ function readWants(data, limits, now) {
 
 /**
  * A delivery's JSON text. `items` are the JSON texts `readBatch` measured, so
- * an item is serialized once however many receivers it goes to. An undefined
- * `revision` is left out.
+ * an item is serialized once however many receivers it goes to. Undefined
+ * optional fields (`revision`, `deliveryId`, `part`, `ackProtocol`) are left out.
  */
-function handoffBody(from, topic, sender, after, next, items, revision) {
+function handoffBody(from, topic, sender, after, next, items, revision, extra = undefined) {
   const head = JSON.stringify({ courier: COURIER_VERSION, op: "deliver", from, topic });
-  const tail = JSON.stringify({ after, next, sender, revision });
+  const tail = JSON.stringify({ after, next, sender, revision, ...extra });
   return `${head.slice(0, -1)},"items":[${items.join()}],${tail.slice(1)}`;
 }
 
 /**
  * A sender's batch, or null when any part of it is out of shape. A bad batch is
  * never delivered, so the receiver's bookmark stays where it was. Each item
- * comes back as its JSON text.
+ * comes back as its JSON text alongside its id.
  */
 function readBatch(data, limits, limit) {
   if (!Array.isArray(data.items) || data.items.length > limit) return null;
   if (!isBookmark(data.next ?? null, limits) || typeof (data.more ?? false) !== "boolean") return null;
   const items = [];
+  const itemIds = [];
   const ids = new Set();
   for (const item of data.items) {
     if (!isRecord(item)) return null;
@@ -249,8 +324,9 @@ function readBatch(data, limits, limit) {
     if (clean.length * 3 > limits.itemBytes && encoder.encode(clean).byteLength > limits.itemBytes) return null;
     ids.add(item.id);
     items.push(clean);
+    itemIds.push(item.id);
   }
-  return { items, next: data.next ?? null, more: data.more === true };
+  return { items, itemIds, next: data.next ?? null, more: data.more === true };
 }
 
 /**
@@ -402,10 +478,15 @@ async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic
 
 function resolveLimits(options) {
   // The locked limits are ceilings: a store may only lower them.
-  return Object.fromEntries(Object.entries(DEFAULT_LIMITS).map(([name, ceiling]) => {
+  const resolved = Object.fromEntries(Object.entries(DEFAULT_LIMITS).map(([name, ceiling]) => {
     const asked = options?.limits?.[name];
     return [name, Number.isInteger(asked) && asked > 0 ? Math.min(asked, ceiling) : ceiling];
   }));
+  const askedDeliver = options?.limits?.deliverItemsPerHandoff;
+  if (Number.isInteger(askedDeliver) && askedDeliver > 0) {
+    resolved.deliverItemsPerHandoff = Math.min(askedDeliver, resolved.maxItemsPerHandoff);
+  }
+  return resolved;
 }
 
 function planReceiverSlots(wants, {
@@ -454,6 +535,8 @@ function planReceiverSlots(wants, {
         deliverFrom: senderId,
         after: want.cursors.has(senderId) ? want.cursors.get(senderId) : want.after,
         revision: want.revisions && (want.revisions.get(senderId) ?? null),
+        deliverLimit: want.deliverLimit,
+        pendingBatch: null,
         needsAdoption: false,
         barePages: 0,
         wildcard: true,
@@ -491,6 +574,8 @@ function planReceiverSlots(wants, {
           deliverFrom: want.from,
           after,
           revision,
+          deliverLimit: want.deliverLimit,
+          pendingBatch: null,
           needsAdoption,
           barePages: 0,
           wildcard: false,
@@ -712,7 +797,13 @@ export async function runCourier(runtime, options = {}) {
 
   const now = Date.now();
   const slotsByReceiver = [];
-  const wantsBody = JSON.stringify({ courier: COURIER_VERSION, op: "wants", kick: isKick || undefined });
+  const wantsBody = JSON.stringify({
+    courier: COURIER_VERSION,
+    op: "wants",
+    kick: isKick || undefined,
+    capabilities: COURIER_CAPABILITIES,
+    defaultMaxBatchSize: Math.min(limits.deliverItemsPerHandoff ?? SAFE_DEFAULT_DELIVER_ITEMS, SAFE_DEFAULT_DELIVER_ITEMS),
+  });
 
   for (const receiver of inboxes) {
     const asked = await knock(runtime, receiver, INBOX_ROUTE, wantsBody);
@@ -766,7 +857,7 @@ export async function runCourier(runtime, options = {}) {
       const sub = slot.senders.shift();
       // Only a nonempty accepted handoff spends the budget; if budget is 0, still clear already-cached empty senders in memory.
       if (budget <= 0) {
-        const cached = sub.needsAdoption
+        const cached = sub.needsAdoption || sub.pendingBatch
           ? null
           : peekCachedOutbox(outboxCache, unknownTopics, sub.senderId, slot.topic, sub.after, slot.limit);
         if (
@@ -799,66 +890,231 @@ export async function runCourier(runtime, options = {}) {
         if (isRevision(stamp.data.revision)) sub.revision = stamp.data.revision;
       }
 
-      const polled = await pollOutbox(
-        runtime,
-        outboxCache,
-        unknownTopics,
-        limits,
-        sub.senderId,
-        slot.topic,
-        sub.after,
-        slot.limit,
-      );
-      if (!polled.ok) {
-        if (!(sub.wildcard && polled.code === "UNKNOWN_TOPIC")) {
-          problems.push({ plugin: sub.senderId, code: polled.code, route: OUTBOX_ROUTE, topic: slot.topic });
+      if (!sub.pendingBatch) {
+        const polled = await pollOutbox(
+          runtime,
+          outboxCache,
+          unknownTopics,
+          limits,
+          sub.senderId,
+          slot.topic,
+          sub.after,
+          slot.limit,
+        );
+        if (!polled.ok) {
+          if (!(sub.wildcard && polled.code === "UNKNOWN_TOPIC")) {
+            problems.push({ plugin: sub.senderId, code: polled.code, route: OUTBOX_ROUTE, topic: slot.topic });
+          }
+          continue;
         }
-        continue;
-      }
-      const { batch } = polled;
-      const advanced = batch.next !== null && batch.next !== sub.after;
-      if (batch.items.length === 0 && !advanced) {
-        if (batch.more) {
+        const { batch } = polled;
+        const advanced = batch.next !== null && batch.next !== sub.after;
+        if (batch.items.length === 0 && !advanced) {
+          if (batch.more) {
+            report.unfinished = true;
+            problems.push({ plugin: sub.senderId, code: "STALLED", route: OUTBOX_ROUTE, topic: slot.topic });
+          }
+          continue;
+        }
+        if (batch.items.length === 0 && sub.barePages >= limits.handoffsPerRun) {
           report.unfinished = true;
-          problems.push({ plugin: sub.senderId, code: "STALLED", route: OUTBOX_ROUTE, topic: slot.topic });
+          continue;
         }
-        continue;
-      }
-      if (batch.items.length === 0 && sub.barePages >= limits.handoffsPerRun) {
-        report.unfinished = true;
-        continue;
+        sub.pendingBatch = {
+          after: sub.after,
+          next: batch.next,
+          more: batch.more,
+          items: batch.items,
+          itemIds: batch.itemIds,
+          offset: 0,
+          chunkSize: Math.max(1, Math.min(sub.deliverLimit, batch.items.length)),
+          sentParts: 0,
+        };
       }
 
-      const stalled = batch.items.length > 0 && batch.more === true && !advanced;
+      const pending = sub.pendingBatch;
+      const chunkSize = Math.max(1, Math.min(pending.chunkSize, sub.deliverLimit));
+      const end = Math.min(pending.items.length, pending.offset + chunkSize);
+      const chunk = pending.items.slice(pending.offset, end);
+      const chunkIds = pending.itemIds.slice(pending.offset, end);
+      const isFinalChunk = end >= pending.items.length;
+      const advanced = pending.next !== null && pending.next !== pending.after;
+      const chunkNext = isFinalChunk ? pending.next : pending.after;
+      const stalled = isFinalChunk && pending.items.length > 0 && pending.more === true && !advanced;
+      const deliveryId = makeDeliveryId(
+        slot.receiver,
+        sub.senderId,
+        sub.deliverFrom,
+        slot.topic,
+        pending.after,
+        chunkNext,
+        chunkIds,
+      );
+      const isSplit = pending.items.length > chunk.length || pending.offset > 0;
+      const part = isSplit
+        ? { index: pending.sentParts, count: pending.sentParts + Math.ceil((pending.items.length - pending.offset) / chunkSize) }
+        : undefined;
       const given = await knock(
         runtime,
         slot.receiver,
         INBOX_ROUTE,
-        handoffBody(sub.deliverFrom, slot.topic, sub.senderId, sub.after, batch.next, batch.items, sub.revision),
+        handoffBody(sub.deliverFrom, slot.topic, sub.senderId, pending.after, chunkNext, chunk, sub.revision, {
+          deliveryId,
+          ackProtocol: 1,
+          ...(part ? { part } : {}),
+        }),
       );
       if (!given.ok) {
+        if (OVERSIZED_ERROR_CODES.has(given.code) && chunk.length > 1) {
+          const nextSize = Math.max(1, Math.floor(chunk.length / 2));
+          pending.chunkSize = nextSize;
+          sub.deliverLimit = Math.min(sub.deliverLimit, nextSize);
+          slot.senders.unshift(sub);
+          queue.push(slot);
+          break;
+        }
+        sub.pendingBatch = null;
+        if (OVERSIZED_ERROR_CODES.has(given.code) || isSplit || pending.more) report.unfinished = true;
         problems.push({ plugin: slot.receiver, code: given.code, route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
       } else {
-        const rejected = given.data.moved === false;
-        let carried = batch.items.length;
-        // A refused cursor counts only the items the receiver says it saved.
-        if (rejected) carried = Number.isInteger(given.data.saved) ? Math.min(given.data.saved, carried) : 0;
-        if (carried > 0) {
-          budget -= 1;
-          report.handoffs += 1;
-          report.delivered += carried;
-        }
-        if (stalled) {
-          report.unfinished = true;
-          problems.push({ plugin: sub.senderId, code: "STALLED", route: OUTBOX_ROUTE, topic: slot.topic });
-        } else if (rejected || !advanced) {
-          // `{ moved: false }` is the inbox refusing the cursor. Do not keep paging from `next`.
-          if (rejected && batch.more && advanced) report.unfinished = true;
+        const hintedMax = Number.isInteger(given.data.maxBatchSize) && given.data.maxBatchSize > 0
+          ? given.data.maxBatchSize
+          : null;
+        const explicitOversized = given.data.moved === false &&
+          (given.data.rejected === true ||
+            OVERSIZED_ERROR_CODES.has(given.data.code) ||
+            (hintedMax !== null && hintedMax < chunk.length && (given.data.saved === 0 || given.data.saved === undefined)));
+
+        if (given.data.ackProtocol === 1) {
+          const consumed = given.data.consumedCount;
+          const hasCursor = Object.hasOwn(given.data, "cursor") && given.data.cursor !== undefined;
+          const movedFlag = given.data.moved;
+          const movedValid = movedFlag === undefined || typeof movedFlag === "boolean";
+          const isMoved = movedFlag === true;
+          const newOffset = Number.isInteger(consumed) ? pending.offset + consumed : -1;
+          const completesBatch = newOffset === pending.items.length;
+          const cursorValid = !hasCursor || isBookmark(given.data.cursor, limits);
+          const badMove =
+            !movedValid ||
+            (isMoved && (!completesBatch || (consumed === 0 && chunk.length > 0) || !advanced));
+          const badCursor =
+            !cursorValid ||
+            (hasCursor && (!completesBatch || !isMoved) && given.data.cursor !== pending.after) ||
+            (isMoved && completesBatch && hasCursor && given.data.cursor !== pending.next);
+
+          if (
+            !Number.isInteger(consumed) ||
+            consumed < 0 ||
+            consumed > chunk.length ||
+            badMove ||
+            badCursor
+          ) {
+            sub.pendingBatch = null;
+            report.unfinished = true;
+            problems.push({ plugin: slot.receiver, code: "NOT_A_COURIER_ANSWER", route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
+          } else if (given.data.stale === true) {
+            sub.pendingBatch = null;
+            if (isSplit || pending.more) report.unfinished = true;
+          } else {
+            const rawSaved = Number.isInteger(given.data.saved) && given.data.saved >= 0 ? given.data.saved : consumed;
+            const carried = Math.min(rawSaved, consumed);
+            if (carried > 0) {
+              budget -= 1;
+              report.handoffs += 1;
+              report.delivered += carried;
+            }
+            pending.offset = newOffset;
+            if (pending.offset < pending.items.length) {
+              const remaining = pending.items.length - pending.offset;
+              if (consumed === 0 && chunk.length <= 1) {
+                sub.pendingBatch = null;
+                report.unfinished = true;
+                problems.push({ plugin: slot.receiver, code: "OVERSIZED_BATCH", route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
+              } else {
+                if (consumed === 0) {
+                  const nextSize = hintedMax ? Math.min(hintedMax, chunk.length - 1) : Math.max(1, Math.floor(chunk.length / 2));
+                  pending.chunkSize = nextSize;
+                  sub.deliverLimit = Math.min(sub.deliverLimit, nextSize);
+                } else if (hintedMax) {
+                  pending.chunkSize = Math.min(hintedMax, remaining);
+                  sub.deliverLimit = Math.min(sub.deliverLimit, hintedMax);
+                } else {
+                  pending.chunkSize = Math.min(consumed, pending.chunkSize, remaining);
+                }
+                if (consumed > 0) pending.sentParts += 1;
+                slot.senders.unshift(sub);
+              }
+            } else {
+              sub.pendingBatch = null;
+              if (stalled) {
+                report.unfinished = true;
+                problems.push({ plugin: sub.senderId, code: "STALLED", route: OUTBOX_ROUTE, topic: slot.topic });
+              } else if (!isMoved || !advanced) {
+                if (!isMoved && (pending.more || isSplit) && advanced) report.unfinished = true;
+              } else {
+                if (pending.items.length === 0) sub.barePages += 1;
+                sub.after = pending.next;
+                sub.revision = isRevision(given.data.revision) ? given.data.revision : undefined;
+                if (pending.more) slot.senders.push(sub);
+              }
+            }
+          }
+        } else if (given.data.stale === true || given.data.accepted === false) {
+          sub.pendingBatch = null;
+          if (isSplit || pending.more) report.unfinished = true;
+        } else if (explicitOversized) {
+          if (chunk.length > 1) {
+            const nextSize = hintedMax ? Math.min(hintedMax, chunk.length - 1) : Math.max(1, Math.floor(chunk.length / 2));
+            pending.chunkSize = nextSize;
+            sub.deliverLimit = Math.min(sub.deliverLimit, nextSize);
+            slot.senders.unshift(sub);
+          } else {
+            sub.pendingBatch = null;
+            report.unfinished = true;
+            problems.push({
+              plugin: slot.receiver,
+              code: typeof given.data.code === "string" ? given.data.code : "OVERSIZED_BATCH",
+              route: INBOX_ROUTE,
+              from: sub.deliverFrom,
+              topic: slot.topic,
+            });
+          }
+        } else if (!isFinalChunk) {
+          // Non-final split chunks intentionally keep `next === after` so the bookmark never advances past the durably completed prefix.
+          const carried = Number.isInteger(given.data.saved) && given.data.saved >= 0
+            ? Math.min(given.data.saved, chunk.length)
+            : chunk.length;
+          if (carried > 0) {
+            budget -= 1;
+            report.handoffs += 1;
+            report.delivered += carried;
+          }
+          pending.offset = end;
+          pending.sentParts += 1;
+          slot.senders.unshift(sub);
         } else {
-          if (batch.items.length === 0) sub.barePages += 1;
-          sub.after = batch.next;
-          sub.revision = isRevision(given.data.revision) ? given.data.revision : undefined;
-          if (batch.more) slot.senders.push(sub);
+          const rejected = given.data.moved === false;
+          let carried = chunk.length;
+          // A refused cursor counts only the items the receiver says it saved.
+          if (rejected) carried = Number.isInteger(given.data.saved) && given.data.saved >= 0 ? Math.min(given.data.saved, carried) : 0;
+          if (carried > 0) {
+            budget -= 1;
+            report.handoffs += 1;
+            report.delivered += carried;
+          }
+          sub.pendingBatch = null;
+          if (stalled) {
+            report.unfinished = true;
+            problems.push({ plugin: sub.senderId, code: "STALLED", route: OUTBOX_ROUTE, topic: slot.topic });
+          } else if (rejected || !advanced) {
+            // `{ moved: false }` is the inbox refusing the cursor. Do not keep paging from `next`.
+            if (rejected && (pending.more || isSplit) && advanced) report.unfinished = true;
+          } else {
+            if (pending.items.length === 0) sub.barePages += 1;
+            sub.after = pending.next;
+            sub.revision = isRevision(given.data.revision) ? given.data.revision : undefined;
+            if (pending.more) slot.senders.push(sub);
+          }
         }
       }
       // Yield after one handoff on this `(receiver, want)` slot so later subscriptions get their turn.

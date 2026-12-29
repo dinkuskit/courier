@@ -38,6 +38,8 @@ export interface CourierWant {
   topic: string;
   /** Items per handoff, 1 to 100. Default 50. */
   limit?: number;
+  /** Optional verified per-delivery item cap enforced before reading or mutating inbox state. */
+  maxBatchSize?: number;
 }
 
 export interface CourierDelivery {

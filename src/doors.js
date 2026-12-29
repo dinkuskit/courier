@@ -134,7 +134,11 @@ function normalizeWants(list) {
       continue;
     }
     topics.add(want.topic);
-    out.push({ from: want.from, topic: want.topic, limit: itemLimit(want.limit) });
+    const entry = { from: want.from, topic: want.topic, limit: itemLimit(want.limit) };
+    if (Number.isInteger(want.maxBatchSize) && want.maxBatchSize > 0) {
+      entry.maxBatchSize = Math.min(want.maxBatchSize, MAX_ITEMS);
+    }
+    out.push(entry);
     if (out.length >= MAX_WANTS) break;
   }
   return out;
@@ -323,6 +327,7 @@ export function inboxDoor({ wants, deliver }) {
             }
           }
           const item = { from: "*", topic: want.topic, after: null, limit: want.limit };
+          if (want.maxBatchSize !== undefined) item.maxBatchSize = want.maxBatchSize;
           if (hasCursors) item.cursors = cursors;
           if (hasRevisions) item.revisions = revisions;
           if (blocked.length > 0) item.blocked = blocked;
@@ -338,6 +343,7 @@ export function inboxDoor({ wants, deliver }) {
             revision: laneRevision(state, key),
             limit: want.limit,
           };
+          if (want.maxBatchSize !== undefined) item.maxBatchSize = want.maxBatchSize;
           const block = Object.hasOwn(state.blocked, key) ? state.blocked[key] : null;
           if (block && Date.parse(block.retryAt) > now) item.retryAt = block.retryAt;
           answer.push(item);
@@ -364,8 +370,13 @@ export function inboxDoor({ wants, deliver }) {
       const next = stringOrNull(input.next);
 
       const declared = normalizeWants(typeof wants === "function" ? await wants(ctx) : wants);
-      if (!declared.some((w) => w.topic === topic && (w.from === from || w.from === "*"))) {
+      const matchedWant = declared.find((w) => w.topic === topic && w.from === from)
+        ?? declared.find((w) => w.topic === topic && w.from === "*");
+      if (!matchedWant) {
         throw refuse("UNWANTED_TOPIC", "This inbox did not ask for that sender and topic.", 400);
+      }
+      if (matchedWant.maxBatchSize !== undefined && items.length > matchedWant.maxBatchSize) {
+        throw refuse("OVERSIZED_BATCH", `This inbox takes at most ${matchedWant.maxBatchSize} items per delivery.`, 400);
       }
 
       const key = laneKey(from, topic);
@@ -407,8 +418,9 @@ export function inboxDoor({ wants, deliver }) {
       const loaded = await loadState(ctx, migrationWants, true);
       const initial = readLane(loaded.state, key, after, claimed);
       const expectedRev = carried === undefined ? initial.revision : carried;
+      const ackRefusal = input.ackProtocol === 1 ? { ackProtocol: 1, consumedCount: 0, stale: true } : undefined;
       // Check bookmark freshness and revision before running `deliver` side effects.
-      if (initial.revision !== expectedRev || !initial.here) return unmoved();
+      if (initial.revision !== expectedRev || !initial.here) return unmoved(ackRefusal);
 
       // Applies this lane's change with compare-and-set. `loadState` answers a state no one else
       // holds, so `apply` edits it in place; a lost attempt reloads and checks the lane again.
@@ -439,11 +451,16 @@ export function inboxDoor({ wants, deliver }) {
         throw refuse("DELIVERY_FAILED", reason || "The inbox failed to save the batch.", 500);
       }
 
+      const isNonFinalPart = isRecord(input.part) &&
+        Number.isInteger(input.part.index) &&
+        Number.isInteger(input.part.count) &&
+        input.part.index >= 0 &&
+        input.part.index + 1 < input.part.count;
       const shouldMove = next !== null && next !== after;
       const hadBlocked = Object.hasOwn(loaded.state.blocked, key);
       let moved = false;
       let revision;
-      if (shouldMove || hadBlocked || loaded.migrated) {
+      if (shouldMove || (!isNonFinalPart && hadBlocked) || loaded.migrated) {
         const applied = await commit((state, lane) => {
           if (shouldMove) {
             // The lane that just moved goes last: the courier serves a wildcard's senders in this order.
@@ -451,10 +468,13 @@ export function inboxDoor({ wants, deliver }) {
             state.after[key] = storedForm(next, lane.sender);
             revision = state.revisions[key] = nextLaneRevision(lane.revision);
           }
-          delete state.blocked[key];
+          if (!isNonFinalPart) delete state.blocked[key];
         });
         moved = shouldMove && applied;
         if (!moved) revision = undefined;
+      }
+      if (input.ackProtocol === 1 && !shouldMove) {
+        return { courier: COURIER_VERSION, ackProtocol: 1, consumedCount: items.length, saved, moved: false };
       }
       return { courier: COURIER_VERSION, saved, moved, ...(typeof revision === "string" ? { revision } : {}) };
     }

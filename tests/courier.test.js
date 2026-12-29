@@ -117,11 +117,18 @@ describe("what the courier refuses to carry", () => {
     expect(runtime.calls.every((call) => call.user === undefined)).toBe(true);
   });
 
-  test("asks the sender for the receiver's number, 50 when it names none, never more than 100", async () => {
+  test("asks the sender for the receiver's number, 50 when it names none, never more than 100, and splits unsafe deliveries", async () => {
     const asked = [];
     for (const limit of [undefined, 100, 500]) {
+      const deliveredChunks = [];
       const runtime = fakeRuntime({
-        "reviews courier/inbox": () => ({ success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: null, limit }] } }),
+        "reviews courier/inbox": (body) => {
+          if (body.op === "wants") {
+            return { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: null, limit }] } };
+          }
+          deliveredChunks.push(body.items.length);
+          return { success: true, data: { courier: 1, saved: body.items.length, moved: body.next !== body.after } };
+        },
         "shop courier/outbox": (body) => {
           asked.push(body.limit);
           return { success: true, data: { courier: 1, items: Array.from({ length: body.limit }, (_, n) => item(`x${n}`)), next: "1", more: false } };
@@ -129,9 +136,30 @@ describe("what the courier refuses to carry", () => {
       });
       const report = await runCourier(runtime);
       expect(report.problems).toEqual([]);
-      expect(report.delivered).toBe(asked.at(-1));
+      expect(deliveredChunks.every((size) => size <= 3)).toBe(true);
+      if (limit === undefined) {
+        expect(report.delivered).toBe(50);
+        expect(report.unfinished).toBe(false);
+      } else {
+        // 100 items split at safe default cap 3 = 34 child deliveries; 20 handoffs deliver 60 first.
+        expect(report.handoffs).toBe(20);
+        expect(report.delivered).toBe(60);
+        expect(report.unfinished).toBe(true);
+      }
     }
     expect(asked).toEqual([50, 100, 100]);
+
+    // When a receiver explicitly declares verified maxBatchSize: 100, 100 items deliver in 1 handoff.
+    const explicitRuntime = fakeRuntime({
+      "reviews courier/inbox": (body) => (body.op === "wants"
+        ? { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: null, limit: 500, maxBatchSize: 100 }] } }
+        : { success: true, data: { courier: 1, saved: body.items.length, moved: true } }),
+      "shop courier/outbox": (body) => ({
+        success: true,
+        data: { courier: 1, items: Array.from({ length: body.limit }, (_, n) => item(`x${n}`)), next: "1", more: false },
+      }),
+    });
+    expect(await runCourier(explicitRuntime)).toMatchObject({ handoffs: 1, delivered: 100, unfinished: false, problems: [] });
   });
 
   test("reads the door's code from a sandboxed plugin's refusal, which EmDash passes on only as ROUTE_ERROR", async () => {

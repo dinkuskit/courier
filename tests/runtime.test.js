@@ -194,13 +194,16 @@ describe("delivering with nobody signed in", () => {
     expect(await reviewsBookmark()).toEqual({ mark: "4", sender: SHOP });
   });
 
-  test("a backlog moves 50 at a time and stops at the run's limit; the next run carries the rest", async () => {
-    await ship(1, 120);
+  test("a backlog pre-splits safely, stops at the run's limit, and drains completely across runs without losing items", async () => {
+    await ship(1, 10);
     const first = await runCourier(store.runtime, { limits: { handoffsPerRun: 2 } });
-    expect(first).toMatchObject({ handoffs: 2, delivered: 100, unfinished: true });
+    expect(first).toMatchObject({ handoffs: 2, delivered: 6, unfinished: true });
+    // Bookmark stays at null until the entire 10-item page is durably completed; already-saved prefix deduplicates cleanly.
+    expect(await reviewsBookmark()).toBeNull();
     const second = await runCourier(store.runtime, { limits: { handoffsPerRun: 2 } });
-    expect(second).toMatchObject({ handoffs: 1, delivered: 20, unfinished: false });
-    expect(await invites()).toHaveLength(120);
+    expect(second).toMatchObject({ handoffs: 2, delivered: 4, unfinished: false });
+    expect(await invites()).toHaveLength(10);
+    expect(await reviewsBookmark()).toEqual({ mark: "10", sender: SHOP });
   });
 
   test("the same batch delivered twice changes nothing", async () => {

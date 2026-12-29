@@ -1,6 +1,8 @@
 export declare const COURIER_VERSION: 1;
 export declare const OUTBOX_ROUTE: "courier/outbox";
 export declare const INBOX_ROUTE: "courier/inbox";
+export declare const SAFE_DEFAULT_DELIVER_ITEMS: 3;
+export declare const COURIER_CAPABILITIES: readonly ["pre-split-v1", "ack-prefix-v1"];
 
 export interface CourierLimits {
   itemsPerHandoff: number;
@@ -11,6 +13,8 @@ export interface CourierLimits {
   nameLength: number;
   bookmarkLength: number;
   itemBytes: number;
+  /** Optional ceiling on items per outgoing delivery envelope. */
+  deliverItemsPerHandoff?: number;
 }
 export declare const DEFAULT_LIMITS: Readonly<CourierLimits>;
 
