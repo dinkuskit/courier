@@ -308,73 +308,6 @@ describe("startCourierRunner", () => {
     await runner.stop();
     warn.mockRestore();
   });
-
-  test("regression: health inspection is strictly read-only on legacy KV while subsequent runCourier still migrates", async () => {
-    const { courierHealth } = await loadStore();
-    const legacyVisit = "2026-12-20T11:55:00.000Z";
-    const legacyKv = memoryKv({
-      "courier:last-visit": legacyVisit,
-      "courier:after:shop:order.shipped": "cursor-1",
-    });
-    const putSpy = vi.spyOn(legacyKv, "put");
-    const setSpy = vi.spyOn(legacyKv, "set");
-    const casSpy = vi.spyOn(legacyKv, "compareAndSet");
-    const delSpy = vi.spyOn(legacyKv, "delete");
-
-    const deliver = vi.fn(async ({ items }) => items.length);
-    const runtime = fakeRuntime({
-      "reviews courier/inbox": wrapDoor(inboxDoor({
-        wants: [{ from: "shop", topic: "order.shipped" }],
-        deliver,
-      }), legacyKv),
-      "shop courier/outbox": wrapDoor(outboxDoor({
-        "order.shipped": async ({ after }) => (
-          after === "cursor-1"
-            ? { items: [item("ord-2")], next: "cursor-2", more: false }
-            : { items: [], next: after, more: false }
-        ),
-      }), memoryKv()),
-    });
-
-    const fullHealth = await inspectCourierHealth(runtime);
-    expect(fullHealth).toMatchObject({
-      status: "degraded",
-      pending: { items: 1, lanes: 1, more: false },
-      blocked: { lanes: 0 },
-      lanes: [{ receiver: "reviews", from: "shop", sender: "shop", topic: "order.shipped", state: "pending", pending: 1, more: false }],
-    });
-    expect(deliver).not.toHaveBeenCalled();
-    expect(putSpy).not.toHaveBeenCalled();
-    expect(setSpy).not.toHaveBeenCalled();
-    expect(casSpy).not.toHaveBeenCalled();
-    expect(delSpy).not.toHaveBeenCalled();
-    expect(legacyKv.values.get("courier:state")).toBeUndefined();
-
-    const fastHealth = await courierHealth({ runtime, probeOutboxes: false });
-    expect(fastHealth).toMatchObject({
-      status: "healthy",
-      pending: { items: 0, lanes: 0, more: false },
-      blocked: { lanes: 0 },
-      lanes: [{ receiver: "reviews", from: "shop", sender: "shop", topic: "order.shipped", state: "idle", pending: 0, more: false }],
-    });
-    expect(putSpy).not.toHaveBeenCalled();
-    expect(setSpy).not.toHaveBeenCalled();
-    expect(casSpy).not.toHaveBeenCalled();
-    expect(delSpy).not.toHaveBeenCalled();
-    expect(legacyKv.values.get("courier:state")).toBeUndefined();
-
-    // Subsequent real delivery run still migrates legacy KV into courier:state normally.
-    const report = await runCourier(runtime);
-    expect(report.delivered).toBe(1);
-    expect(deliver).toHaveBeenCalledTimes(1);
-    expect(casSpy).toHaveBeenCalled();
-    expect(legacyKv.values.get("courier:state")?.value).toMatchObject({
-      after: {
-        "shop:order.shipped": { mark: "cursor-2", sender: "shop" },
-      },
-    });
-    expect(legacyKv.values.get("courier:state")?.value.lastVisit).toBeTruthy();
-  });
 });
 
 describe("inspectCourierHealth and courierHealth", () => {
@@ -411,7 +344,7 @@ describe("inspectCourierHealth and courierHealth", () => {
       wiring: [],
       lanes: [{ receiver: "reviews", from: "shop", sender: "shop", topic: "order.shipped", state: "idle", pending: 0, more: false }],
     });
-    // Health inspection uses readOnly:true on wants so KV is never mutated.
+    // Health inspection uses read-only op "inspect" so KV is never mutated.
     expect(inboxKv.values.get("courier:state")).toBeUndefined();
 
     // Pending backlog is reported as degraded with exact counts and zero PII/secret leakage.
@@ -829,6 +762,10 @@ describe("inspectCourierHealth and courierHealth", () => {
       blocked: { lanes: 0 },
       lanes: [{ receiver: "reviews", from: "shop", sender: "shop", topic: "order.shipped", state: "idle", pending: 0, more: false }],
     });
+    expect(runtime.calls.filter((c) => c.route === "courier/inbox").map((c) => c.body)).toEqual([
+      { courier: 1, op: "inspect" },
+      { courier: 1, op: "inspect" },
+    ]);
     expect(putSpy).not.toHaveBeenCalled();
     expect(setSpy).not.toHaveBeenCalled();
     expect(casSpy).not.toHaveBeenCalled();
@@ -846,5 +783,174 @@ describe("inspectCourierHealth and courierHealth", () => {
       },
     });
     expect(legacyKv.values.get("courier:state")?.value.lastVisit).toBeTruthy();
+  });
+
+  test("regression: courierHealth sends op 'inspect', reports older v0.1.0 and pre-PR inboxes as INSPECT_UNSUPPORTED with zero writes, and still inspects updated inboxes", async () => {
+    const { courierHealth } = await loadStore();
+
+    // Simulated v0.1.0 bundled inbox: accepts "wants" (unconditionally writing courier:last-visit)
+    // and refuses unknown operations with BAD_COURIER_REQUEST (via sandboxed ROUTE_ERROR) before writing.
+    const v010Kv = memoryKv();
+    const v010SetSpy = vi.spyOn(v010Kv, "set");
+    const v010PutSpy = vi.spyOn(v010Kv, "put");
+    const v010CasSpy = vi.spyOn(v010Kv, "compareAndSet");
+    const v010DelSpy = vi.spyOn(v010Kv, "delete");
+    const v010Deliver = vi.fn(async ({ items }) => items.length);
+    const v010Inbox = async (body) => {
+      if (body.op === "wants") {
+        await v010Kv.set("courier:last-visit", new Date().toISOString());
+        const after = await v010Kv.get("courier:after:shop:order.shipped");
+        return { success: true, data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after, limit: 50 }] } };
+      }
+      if (body.op === "deliver") {
+        const saved = await v010Deliver({ from: body.from, topic: body.topic, items: body.items });
+        const key = `courier:after:${body.from}:${body.topic}`;
+        const cur = await v010Kv.getVersioned(key);
+        const moved = body.next !== null && body.next !== body.after
+          ? (await v010Kv.compareAndSet(key, cur?.revision ?? null, body.next)).applied
+          : false;
+        return { success: true, data: { courier: 1, saved, moved } };
+      }
+      return {
+        success: false,
+        error: { code: "ROUTE_ERROR", message: 'PluginRouteError: BAD_COURIER_REQUEST: An inbox answers "wants" and "deliver".' },
+      };
+    };
+
+    // Simulated pre-PR main bundled inbox: accepts "wants" (ignoring readOnly and migrating legacy KV
+    // even on kick: true) and refuses unknown operations with BAD_COURIER_REQUEST before touching KV.
+    const prePrKv = memoryKv({
+      "courier:last-visit": "2026-12-20T11:50:00.000Z",
+      "courier:after:shop:order.shipped": "cursor-1",
+    });
+    const prePrSetSpy = vi.spyOn(prePrKv, "set");
+    const prePrPutSpy = vi.spyOn(prePrKv, "put");
+    const prePrCasSpy = vi.spyOn(prePrKv, "compareAndSet");
+    const prePrDelSpy = vi.spyOn(prePrKv, "delete");
+    const prePrDeliver = vi.fn(async ({ items }) => items.length);
+    const prePrInbox = async (body) => {
+      if (body.op === "wants") {
+        const existing = await prePrKv.getVersioned("courier:state");
+        if (!existing) {
+          const visit = await prePrKv.get("courier:last-visit");
+          const after = await prePrKv.get("courier:after:shop:order.shipped");
+          await prePrKv.compareAndSet("courier:state", null, {
+            lastVisit: visit,
+            after: after ? { "shop:order.shipped": after } : {},
+            revisions: {},
+            blocked: {},
+          });
+        }
+        return {
+          success: true,
+          data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: "cursor-1", sender: null, revision: null, limit: 50 }] },
+        };
+      }
+      if (body.op === "deliver") {
+        if (body.items.length === 0 && body.next === body.after && body.sender) {
+          return { success: true, data: { courier: 1, saved: 0, moved: false, bound: true, revision: "1" } };
+        }
+        const saved = await prePrDeliver({ from: body.from, topic: body.topic, items: body.items });
+        return { success: true, data: { courier: 1, saved, moved: true, revision: "2" } };
+      }
+      return {
+        success: false,
+        error: { code: "BAD_COURIER_REQUEST", message: 'BAD_COURIER_REQUEST: An inbox answers "wants" and "deliver".' },
+      };
+    };
+
+    // Updated inbox in the same store using current inboxDoor (supports read-only op: "inspect").
+    const updatedKv = memoryKv({
+      "courier:last-visit": "2026-12-20T11:55:00.000Z",
+      "courier:after:shop:order.shipped": "cursor-1",
+    });
+    const updatedSetSpy = vi.spyOn(updatedKv, "set");
+    const updatedPutSpy = vi.spyOn(updatedKv, "put");
+    const updatedCasSpy = vi.spyOn(updatedKv, "compareAndSet");
+    const updatedDelSpy = vi.spyOn(updatedKv, "delete");
+    const updatedDeliver = vi.fn(async ({ items }) => items.length);
+    const updatedDoor = inboxDoor({
+      wants: [{ from: "shop", topic: "order.shipped" }],
+      deliver: updatedDeliver,
+    });
+
+    const runtime = fakeRuntime({
+      "legacy-v010 courier/inbox": v010Inbox,
+      "legacy-pre-pr courier/inbox": prePrInbox,
+      "updated-reviews courier/inbox": wrapDoor(updatedDoor, updatedKv),
+      "shop courier/outbox": wrapDoor(outboxDoor({
+        "order.shipped": async ({ after }) => (
+          after === "cursor-1"
+            ? { items: [item("ord-2")], next: "cursor-2", more: false }
+            : after === null
+              ? { items: [item("ord-1"), item("ord-2")], next: "cursor-2", more: false }
+              : { items: [], next: after, more: false }
+        ),
+      }), memoryKv()),
+    });
+
+    // Full health inspection via courierHealth and inspectCourierHealth.
+    const health = await courierHealth({ runtime });
+    expect(health).toMatchObject({
+      status: "unhealthy",
+      doors: { outboxes: 1, inboxes: 3 },
+      pending: { items: 1, lanes: 1, more: false },
+      blocked: { lanes: 0 },
+      problems: [
+        { plugin: "legacy-pre-pr", code: "INSPECT_UNSUPPORTED", route: "courier/inbox" },
+        { plugin: "legacy-v010", code: "INSPECT_UNSUPPORTED", route: "courier/inbox" },
+      ],
+      lanes: [
+        { receiver: "updated-reviews", from: "shop", sender: "shop", topic: "order.shipped", state: "pending", pending: 1, more: false },
+      ],
+    });
+
+    // Fast inspection (probeOutboxes: false) also uses only op "inspect" and never falls back.
+    const fast = await inspectCourierHealth(runtime, { probeOutboxes: false });
+    expect(fast).toMatchObject({
+      status: "unhealthy",
+      doors: { outboxes: 1, inboxes: 3 },
+      pending: { items: 0, lanes: 0, more: false },
+      problems: [
+        { plugin: "legacy-pre-pr", code: "INSPECT_UNSUPPORTED", route: "courier/inbox" },
+        { plugin: "legacy-v010", code: "INSPECT_UNSUPPORTED", route: "courier/inbox" },
+      ],
+      lanes: [
+        { receiver: "updated-reviews", from: "shop", sender: "shop", topic: "order.shipped", state: "idle", pending: 0, more: false },
+      ],
+    });
+
+    // Assert every inbox call during health inspection used op: "inspect" — never op: "wants".
+    const inboxCalls = runtime.calls.filter((c) => c.route === "courier/inbox");
+    expect(inboxCalls).toHaveLength(6);
+    expect(inboxCalls.every((c) => c.body.op === "inspect" && c.body.courier === 1)).toBe(true);
+    expect(inboxCalls.some((c) => c.body.op === "wants")).toBe(false);
+
+    // Zero writes to older v0.1.0 inbox, older pre-PR inbox, or updated inbox.
+    for (const spy of [
+      v010SetSpy, v010PutSpy, v010CasSpy, v010DelSpy,
+      prePrSetSpy, prePrPutSpy, prePrCasSpy, prePrDelSpy,
+      updatedSetSpy, updatedPutSpy, updatedCasSpy, updatedDelSpy,
+    ]) {
+      expect(spy).not.toHaveBeenCalled();
+    }
+    expect(v010Kv.values.get("courier:last-visit")).toBeUndefined();
+    expect(prePrKv.values.get("courier:state")).toBeUndefined();
+    expect(updatedKv.values.get("courier:state")).toBeUndefined();
+    expect(v010Deliver).not.toHaveBeenCalled();
+    expect(prePrDeliver).not.toHaveBeenCalled();
+    expect(updatedDeliver).not.toHaveBeenCalled();
+
+    // op "inspect" still enforces the personless COURIER_ONLY guard on updated inboxDoor.
+    await expect(
+      updatedDoor.handler({ user: { id: "admin" }, input: { courier: 1, op: "inspect" } }, { kv: updatedKv }),
+    ).rejects.toMatchObject({ code: "COURIER_ONLY", status: 403 });
+
+    // Normal runCourier still uses op "wants" and delivers cleanly across older and updated inboxes.
+    const report = await runCourier(runtime);
+    expect(report).toMatchObject({ receivers: 3, delivered: 4, problems: [] });
+    expect(v010Kv.values.get("courier:last-visit")).toBeTruthy();
+    expect(prePrKv.values.get("courier:state")).toBeTruthy();
+    expect(updatedKv.values.get("courier:state")).toBeTruthy();
   });
 });

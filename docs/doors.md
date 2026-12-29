@@ -146,9 +146,13 @@ at a time:
   writes** per inbox (refreshing `lastVisit` every 4 minutes inside the
   5-minute `late` window, and migrating legacy `courier:after:*` keys once on
   upgrade). Targeted kicks (`kick: true`) do not write `lastVisit`, so a
-  missing 60-second timer still surfaces as `"missing"`. Read-only health
-  inspection (`readOnly: true`) performs no KV writes at all, including
-  skipping legacy migration.
+  missing 60-second timer still surfaces as `"missing"`.
+- Read-only health inspection sends `{ "courier": 1, "op": "inspect" }` instead
+  of `"wants"`. It answers the same `wants` snapshot shape while performing zero
+  KV writes (no `lastVisit` update and no legacy migration). Older bundled
+  inboxes that do not support `"inspect"` refuse it with `BAD_COURIER_REQUEST`
+  before touching KV; health inspection never falls back to `"wants"` and
+  reports those inboxes as `INSPECT_UNSUPPORTED` in `problems`.
 
 When `sender` is `null` and `after` is a bookmark, the courier adopts that
 bookmark before it asks for news. The adoption delivery is empty, and `next`
@@ -301,7 +305,9 @@ await runner.stop(); // clears the timer and awaits any in-flight tick
   (`"healthy" | "degraded" | "unhealthy"`), `doors`, `pending` counts, `blocked`
   lanes, `problems`, `wiring`, `lastTickAt`, and sanitized `lastError` summaries.
   Neither helper calls `deliver`, advances bookmarks, writes `lastVisit`, or
-  exposes raw item payloads, secrets, or PII.
+  exposes raw item payloads, secrets, or PII. Both inspect inboxes via the
+  read-only `op: "inspect"` operation and report older inboxes that refuse it as
+  `INSPECT_UNSUPPORTED` without falling back to `wants`.
 
 ### Inventory & bidirectional sync rule
 

@@ -537,13 +537,18 @@ export async function inspectCourierHealth(runtime, options = {}) {
   const senders = new Set(outboxes);
   const registrySlugs = outboxes.length > 0 ? await readRegistrySlugs(runtime) : new Map();
   const names = nameSenders(senders, registrySlugs);
-  const wantsBody = JSON.stringify({ courier: COURIER_VERSION, op: "wants", kick: true, readOnly: true });
+  const inspectBody = JSON.stringify({ courier: COURIER_VERSION, op: "inspect" });
   const slots = [];
 
   for (const receiver of inboxes) {
-    const asked = await knock(runtime, receiver, INBOX_ROUTE, wantsBody);
+    const asked = await knock(runtime, receiver, INBOX_ROUTE, inspectBody);
     if (!asked.ok) {
-      if (asked.code !== "NOT_FOUND") problems.push({ plugin: receiver, code: asked.code, route: INBOX_ROUTE });
+      if (asked.code !== "NOT_FOUND") {
+        // Older bundled inboxes refuse unknown op "inspect" with BAD_COURIER_REQUEST before writing KV.
+        // Never fall back to mutating "wants"; report the inbox as unsupported instead.
+        const code = asked.code === "BAD_COURIER_REQUEST" ? "INSPECT_UNSUPPORTED" : asked.code;
+        problems.push({ plugin: receiver, code, route: INBOX_ROUTE });
+      }
       continue;
     }
     const wants = readWants(asked.data, limits, now);
