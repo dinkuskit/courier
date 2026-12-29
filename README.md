@@ -79,8 +79,26 @@ import { checkSenders } from "@dinkuskit/courier";
 const problems = await withEmDashRuntime((runtime) => checkSenders(runtime, { senders }));
 ```
 
-**Node.** Not yet: self-hosted stores are not supported, and the way a Node
-store runs the courier will be decided when they are.
+**Node (local / self-hosted).** When running without Cloudflare Cron Triggers,
+use `startCourierRunner` to poll on a bounded interval (default `60_000` ms,
+clamped to `[50, 3_600_000]`) with overlap protection, `.unref()` so Node
+exits cleanly, error isolation, and graceful `stop()`, and inspect queue or
+delivery failures with `courierHealth`:
+
+```ts
+import { courierHealth, startCourierRunner } from "@dinkuskit/courier/store";
+
+const runner = startCourierRunner({ intervalMs: 60_000, immediate: true });
+const health = await courierHealth({ runner, inspectRuntime: true });
+// On shutdown:
+await runner.stop();
+```
+
+`courierHealth` reports `status` (`"healthy" | "degraded" | "unhealthy"`),
+`lastTickAt`, sanitized `lastError`, pending backlog counts, blocked lanes,
+`problems`, and `wiring` without exposing raw item payloads, secrets, or PII.
+See [docs/doors.md](docs/doors.md#local-node-runner-and-health-inspection) for
+the full options.
 
 ## Add doors to a plugin
 

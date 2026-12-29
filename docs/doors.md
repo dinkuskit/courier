@@ -2,8 +2,10 @@
 
 Status: the owner approved on 22 Nov 2026 (`courier-doors-20261122`,
 `courier-limits-20261122`, `courier-install-20261122`), 23 Nov 2026
-(`courier-registry-sender-slug-20261123`), and 2 Dec 2026
-(`courier-budget-fairness-kick-20261202`). The rule this
+(`courier-registry-sender-slug-20261123`), 2 Dec 2026
+(`courier-budget-fairness-kick-20261202`), and 29 Dec 2026
+(`courier-node-runner-and-health-20261229`, superseding
+`courier-install-20261122`). The rule this
 follows was locked on 22 Nov 2026 as `plugin-communication-rule-20261122` in
 [dinkuskit/dinkuskit](https://github.com/dinkuskit/dinkuskit/blob/main/docs/plugin-communication.md).
 
@@ -145,6 +147,12 @@ at a time:
   5-minute `late` window, and migrating legacy `courier:after:*` keys once on
   upgrade). Targeted kicks (`kick: true`) do not write `lastVisit`, so a
   missing 60-second timer still surfaces as `"missing"`.
+- Read-only health inspection sends `{ "courier": 1, "op": "inspect" }` instead
+  of `"wants"`. It answers the same `wants` snapshot shape while performing zero
+  KV writes (no `lastVisit` update and no legacy migration). Older bundled
+  inboxes that do not support `"inspect"` refuse it with `BAD_COURIER_REQUEST`
+  before touching KV; health inspection never falls back to `"wants"` and
+  reports those inboxes as `INSPECT_UNSUPPORTED` in `problems`.
 
 When `sender` is `null` and `after` is a bookmark, the courier adopts that
 bookmark before it asks for news. The adoption delivery is empty, and `next`
@@ -267,6 +275,39 @@ with the 60-second scheduled timer remaining the guaranteed durability backstop.
 2 handoffs, skips `lastVisit` writes, coalesces duplicate in-flight kicks for
 the same `(from, topic)` without blocking `courierTick()`, and relies on the
 60-second `courierScheduled()` timer as the guaranteed durability backstop.
+
+### Local Node runner and health inspection
+
+When running outside Cloudflare Workers (such as local Node development), stores
+do not receive minute Cron Triggers. `@dinkuskit/courier/store` provides an
+opt-in Node interval runner and a programmatic health snapshot helper:
+
+```ts
+import { courierHealth, startCourierRunner } from "@dinkuskit/courier/store";
+
+const runner = startCourierRunner({
+  intervalMs: 60_000, // clamped to [50, 3_600_000]
+  unref: true,        // default: true, so Node exits cleanly
+  immediate: false,   // set true to run one tick right away
+});
+
+const health = await courierHealth({ runner, inspectRuntime: true });
+await runner.stop(); // clears the timer and awaits any in-flight tick
+```
+
+- **Overlap & crash protection:** `startCourierRunner` guards ticks with an
+  `inFlight` lock so slow ticks never stack, and isolates transient runtime or
+  delivery errors so the host process never crashes. Call `runner.tick()` to
+  trigger a tick manually or `runner.health()` for synchronous timing/error state.
+- **Health inspection (`courierHealth`, `inspectCourierHealth`):**
+  `inspectCourierHealth(runtime, options)` (from `@dinkuskit/courier`) and
+  `courierHealth(options)` (from `@dinkuskit/courier/store`) report `status`
+  (`"healthy" | "degraded" | "unhealthy"`), `doors`, `pending` counts, `blocked`
+  lanes, `problems`, `wiring`, `lastTickAt`, and sanitized `lastError` summaries.
+  Neither helper calls `deliver`, advances bookmarks, writes `lastVisit`, or
+  exposes raw item payloads, secrets, or PII. Both inspect inboxes via the
+  read-only `op: "inspect"` operation and report older inboxes that refuse it as
+  `INSPECT_UNSUPPORTED` without falling back to `wants`.
 
 ### Inventory & bidirectional sync rule
 

@@ -10,3 +10,6 @@
 {"action": "decision_locked", "at": "2026-11-24T04:22:32+00:00", "data": {"decision_id": "courier-registry-sender-slug-20261123"}, "event_id": "a8a84a53-7c6c-41f1-b1f8-722053d90221"}
 {"action": "decision_proposed", "at": "2026-12-02T19:34:46+00:00", "data": {"decision_id": "courier-budget-fairness-kick-20261202"}, "event_id": "04858a35-3c5d-4e2d-b68e-1f15b2ae8d7a"}
 {"action": "decision_locked", "at": "2026-12-02T19:34:47+00:00", "data": {"decision_id": "courier-budget-fairness-kick-20261202"}, "event_id": "c3c27315-353b-45c5-a374-de423aa35717"}
+{"action": "decision_proposed", "at": "2026-12-29T11:23:30+00:00", "data": {"decision_id": "courier-node-runner-and-health-20261229"}, "event_id": "6b55388e-92d5-459b-a8bf-673e4058f8ac"}
+{"action": "decision_locked", "at": "2026-12-29T11:23:30+00:00", "data": {"decision_id": "courier-node-runner-and-health-20261229"}, "event_id": "c83af66c-f039-4f55-95bc-926a991aaac6"}
+{"action": "decision_superseded", "at": "2026-12-29T11:23:30+00:00", "data": {"affected": ["courier-budget-fairness-kick-20261202"], "decision_id": "courier-install-20261122", "replacement_id": "courier-node-runner-and-health-20261229"}, "event_id": "a5f21aef-835b-468b-b168-42b16038c4ba"}

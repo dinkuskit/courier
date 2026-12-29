@@ -271,19 +271,21 @@ export function inboxDoor({ wants, deliver }) {
   return door(async (first, second) => {
     const { route, ctx } = parts(first, second);
     const input = onlyTheCourier(route, ctx);
-    if (input.op === "wants") {
+    if (input.op === "wants" || input.op === "inspect") {
       const now = Date.now();
       const list = normalizeWants(typeof wants === "function" ? await wants(ctx) : wants);
       const loaded = await loadState(ctx, list, false);
       const { state } = loaded;
-      if (input.kick === true) {
-        if (loaded.migrated && (state.lastVisit !== null || Object.keys(state.after).length > 0)) {
-          await ctx.kv.compareAndSet(INBOX_STATE_KEY, loaded.revision, state);
-        }
-      } else if (loaded.migrated || !state.lastVisit || now - Date.parse(state.lastVisit) >= VISIT_REFRESH_MS) {
-        const updated = { ...state, lastVisit: new Date(now).toISOString() };
-        if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, loaded.revision, updated)).applied) {
-          state.lastVisit = updated.lastVisit;
+      if (input.op === "wants") {
+        if (input.kick === true) {
+          if (loaded.migrated && (state.lastVisit !== null || Object.keys(state.after).length > 0)) {
+            await ctx.kv.compareAndSet(INBOX_STATE_KEY, loaded.revision, state);
+          }
+        } else if (loaded.migrated || !state.lastVisit || now - Date.parse(state.lastVisit) >= VISIT_REFRESH_MS) {
+          const updated = { ...state, lastVisit: new Date(now).toISOString() };
+          if ((await ctx.kv.compareAndSet(INBOX_STATE_KEY, loaded.revision, updated)).applied) {
+            state.lastVisit = updated.lastVisit;
+          }
         }
       }
       const answer = [];
@@ -456,7 +458,7 @@ export function inboxDoor({ wants, deliver }) {
       }
       return { courier: COURIER_VERSION, saved, moved, ...(typeof revision === "string" ? { revision } : {}) };
     }
-    throw refuse("BAD_COURIER_REQUEST", "An inbox answers \"wants\" and \"deliver\".", 400);
+    throw refuse("BAD_COURIER_REQUEST", "An inbox answers \"wants\", \"inspect\" and \"deliver\".", 400);
   });
 }
 
