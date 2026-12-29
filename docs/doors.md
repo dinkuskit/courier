@@ -62,6 +62,7 @@ set, and the courier never calls over HTTP.
 | `COURIER_ONLY` | 403 | The call carries a signed-in person. |
 | `BAD_COURIER_REQUEST` | 400 | The call is not a courier request, or names an unknown operation. |
 | `UNWANTED_TOPIC` | 400 | The delivery names a `(from, topic)` pair the inbox never asked for in `wants`. |
+| `OVERSIZED_BATCH` | 400 | The delivery carries more items than the inbox's declared `maxBatchSize` (refused before any KV read or write). The courier halves its chunk size and adaptive outbox request limit down to 1 and retries. |
 | `UNKNOWN_TOPIC` | 404 | The outbox does not send that topic. |
 | `BAD_BATCH` | 500 | The topic's reader answered no item list, or more items than asked. The door never cuts an answer short, because its bookmark would pass items nobody was given. |
 | `DELIVERY_FAILED` | 500 | The inbox's `deliver` handler threw; its bookmark stays where it was and that `(from, topic)` lane backs off. |
@@ -99,12 +100,22 @@ answers
 ### `courier/inbox` (a plugin that receives news)
 
 ```json
-{ "courier": 1, "op": "wants" }
+{
+  "courier": 1,
+  "op": "wants",
+  "capabilities": ["pre-split-v1", "ack-prefix-v1"],
+  "defaultMaxBatchSize": 3
+}
 ```
 
-answers what it listens to. Each entry names the bookmark, the outbox that
-bookmark was saved for, the row's stored revision, and how many items it takes
-at a time:
+`capabilities` advertises the courier's sender-side pre-splitting and prefix-ack
+readiness (`COURIER_CAPABILITIES = ["pre-split-v1", "ack-prefix-v1"]`), and
+`defaultMaxBatchSize` reports the safe per-delivery default (`SAFE_DEFAULT_DELIVER_ITEMS = 3`,
+or lower when `limits.deliverItemsPerHandoff` lowers it).
+
+`wants` answers what it listens to. Each entry names the bookmark, the outbox
+that bookmark was saved for, the row's stored revision, how many items it takes
+at a time, and optionally a verified `maxBatchSize`:
 
 ```json
 {
@@ -115,7 +126,8 @@ at a time:
     "after": "41",
     "sender": "r_gshdrqaldna3r7sn",
     "revision": "7f3a",
-    "limit": 50
+    "limit": 50,
+    "maxBatchSize": 3
   }]
 }
 ```
@@ -138,8 +150,25 @@ at a time:
   only when it is `null` or a string of at most 128 characters. A `wants`
   answer that omits `revision` is the older contract: the delivery omits it
   too.
-- `limit` is 1 to 100, and 50 when it is left out. The courier asks the sender
-  for that many and refuses a batch with more.
+- `limit` is 1 to 100, and 50 when it is left out. The courier refuses any
+  outbox batch with more than `limit` items.
+- `maxBatchSize` is an optional verified per-delivery item cap (1 to 100).
+  `inboxDoor` enforces `maxBatchSize` before touching KV, rejecting larger
+  envelopes with `OVERSIZED_BATCH`.
+- **Safe default cap and smaller sender page requests (`SAFE_DEFAULT_DELIVER_ITEMS = 3`):**
+  To protect sandboxed receivers running under EmDash's per-route bridge call
+  budget during mixed-version rollouts, the courier computes each lane's
+  effective chunk ceiling as:
+  - `Math.min(limit, maxBatchSize, limits.deliverItemsPerHandoff ?? maxItemsPerHandoff)`
+    when the receiver declares `maxBatchSize`;
+  - `Math.min(limit, SAFE_DEFAULT_DELIVER_ITEMS, limits.deliverItemsPerHandoff ?? SAFE_DEFAULT_DELIVER_ITEMS)`
+    when `maxBatchSize` is omitted (so a store override never raises undeclared
+    legacy receivers above `3`).
+  The courier passes that effective ceiling as `limit` when requesting pages
+  from `courier/outbox`. Compliant senders return cursor-bearing `<= 3`-item
+  pages (`after -> next` advances every handoff), so legacy receivers never
+  receive pinned `next === after` split chunks—preserving both `moved: false`
+  stop-on-refusal and legacy `1m -> 2m -> 5m -> 15m -> 60m` backoff escalation.
 - All bookmarks (with outbox sender identity and per-lane revisions), per-lane
   retry backoff, and `lastVisit` live in a single KV JSON record
   (`courier:state`) so an idle scheduled tick spends **1 KV read and 0 KV
@@ -187,7 +216,8 @@ Then, for each batch:
 {
   "courier": 1, "op": "deliver", "from": "dinkus-commerce", "topic": "order.shipped",
   "items": [], "after": "41", "next": "42",
-  "sender": "r_gshdrqaldna3r7sn", "revision": "8c1b"
+  "sender": "r_gshdrqaldna3r7sn", "revision": "8c1b",
+  "deliveryId": "<sha256-hex>", "ackProtocol": 1
 }
 ```
 
@@ -196,6 +226,35 @@ answers `{ "courier": 1, "saved": 1, "moved": true, "revision": "9d02" }`.
 - `from` is the name the receiver asked for, so the bookmark key stays stable.
   `sender` is the outbox id that name resolved to. A legacy delivery may omit
   `sender`, `revision`, or both.
+- `deliveryId` is a deterministic SHA-256 hex digest of
+  `[version, receiver, senderId, from, topic, after, next, itemIds]`, so retries
+  of the exact same envelope emit the exact same idempotency ID.
+- `ackProtocol: 1` opts updated receivers into explicit prefix acknowledgement.
+  When a batch must be split into multiple child envelopes (for example, when a
+  non-compliant sender ignores the smaller `limit` and returns more items than
+  the effective ceiling, or when a receiver rejects an envelope with
+  `OVERSIZED_BATCH`), each child envelope carries `part: { index, count }` and
+  non-final chunks pin `next === after` so the bookmark never advances past a
+  durably completed prefix.
+- **Prefix acknowledgement (`ackProtocol: 1`) and `OVERSIZED_BATCH` recovery:**
+  - An `ackProtocol: 1` receiver may acknowledge a prefix or full chunk via
+    `{ "courier": 1, "ackProtocol": 1, "consumedCount": N, "saved": M, "moved": false, "stale"?: boolean, "cursor"?: string | null, "maxBatchSize"?: number }`.
+    The courier validates `consumedCount` (`0 <= consumedCount <= chunk.length`),
+    `moved`, `rejected`, and any returned `cursor` fail-closed (reporting
+    `NOT_A_COURIER_ANSWER` and halting the lane on mismatch), and halts on
+    `stale: true` without advancing.
+  - On a non-final split chunk, if a legacy receiver does not answer with
+    `ackProtocol: 1`, the courier advances to the next chunk only when
+    `saved > 0`; a plain `{ "courier": 1, "saved": 0, "moved": false }` stops
+    the lane immediately (`unfinished: true`) without advancing or skipping items.
+  - When a receiver rejects an envelope with `OVERSIZED_BATCH` (or another
+    oversized code, `{ "moved": false, "rejected": true, "maxBatchSize": N }`,
+    or `ackProtocol: 1` `consumedCount: 0`), the courier halves the chunk size
+    (or uses `maxBatchSize`, down to `1`), shrinks the lane's adaptive `outbox`
+    request `limit` so subsequent outbox fetches ask the sender for
+    cursor-bearing smaller pages directly, and retries the unconsumed suffix in
+    causal order. Rejecting a 1-item envelope stops cleanly with
+    `unfinished: true` and records the problem.
 - Before calling `deliver`, the door verifies that `(from, topic)` matches its
   declared `wants` (`UNWANTED_TOPIC` if not), that its current bookmark matches
   `after` (or `after === null` on a sender rebind), and that its per-lane
@@ -377,7 +436,8 @@ the entry delivers the waiting news. A kick does not check the wiring.
 
 | Limit | Value |
 | --- | --- |
-| Items in one handoff | 50, or up to 100 when the receiver asks |
+| Items in one handoff (`limit` ceiling) | 50, or up to 100 when the receiver asks |
+| Safe default delivery & outbox page cap (`SAFE_DEFAULT_DELIVER_ITEMS`) | 3 for undeclared receivers; receivers may opt into higher caps via `maxBatchSize` (up to 100), or stores may lower via `limits.deliverItemsPerHandoff` |
 | Handoffs in one run, across every receiver (an answer with nothing new is not one) | 20 (`courierKick` defaults to 2) |
 | Bytes in one item | 8 KB |
 | Topics one receiver may want | 20 |

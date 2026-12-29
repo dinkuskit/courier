@@ -1,7 +1,7 @@
 /**
- * Wave 1 tests for pre-splitting outgoing delivery envelopes, deterministic
- * child delivery idempotency IDs, per-order causal ordering, oversized pending
- * backlog recovery, and D12 rejection / partial-ack retention.
+ * Tests for pre-splitting outgoing delivery envelopes, deterministic child
+ * delivery idempotency IDs, per-order causal ordering, oversized pending
+ * backlog recovery, and partial-ack retention.
  */
 import { definePlugin } from "emdash";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -269,7 +269,7 @@ describe("deterministic child delivery IDs and per-order causal ordering", () =>
   });
 });
 
-describe("oversized pending recovery and D12 acknowledgement contract", () => {
+describe("oversized pending recovery and prefix acknowledgement contract", () => {
   test("inboxDoor with maxBatchSize rejects oversized envelopes before any KV reads or writes", async () => {
     const kv = memoryKv();
     const deliver = async ({ items }) => items.length;
@@ -411,7 +411,7 @@ describe("oversized pending recovery and D12 acknowledgement contract", () => {
     expect(bookmark).toBe("5");
   });
 
-  test("enforces D12 partial-ack contract: never advances past consumedCount and retains unconsumed suffix", async () => {
+  test("enforces partial-ack contract: never advances past consumedCount and retains unconsumed suffix", async () => {
     const delivered = [];
     const calls = [];
     let bookmark = "0";
@@ -610,12 +610,12 @@ describe("oversized pending recovery and D12 acknowledgement contract", () => {
   });
 });
 
-describe("review regressions: D12 cursor validation, ceiling enforcement, stale refusal, and split backoff", () => {
+describe("review regressions: prefix-ack cursor validation, ceiling enforcement, stale refusal, and split backoff", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  test("D12 ackProtocol: 1 fails closed on premature, spoofed, mismatched, or non-bookmark cursors and invalid moved flags", async () => {
+  test("ackProtocol: 1 fails closed on premature, spoofed, mismatched, or non-bookmark cursors and invalid moved/rejected flags", async () => {
     const badAnswers = [
       // Premature cursor advance on partial prefix (2 of 5)
       { courier: 1, ackProtocol: 1, consumedCount: 2, saved: 2, moved: true, cursor: "5" },
@@ -627,6 +627,8 @@ describe("review regressions: D12 cursor validation, ceiling enforcement, stale 
       { courier: 1, ackProtocol: 1, consumedCount: 2, saved: 2, moved: false, cursor: 12345 },
       // moved: true with 0 consumed on non-empty chunk
       { courier: 1, ackProtocol: 1, consumedCount: 0, saved: 0, moved: true, cursor: "5" },
+      // Contradictory rejected: true with consumedCount > 0
+      { courier: 1, ackProtocol: 1, consumedCount: 2, saved: 2, moved: false, rejected: true },
     ];
 
     for (const badAnswer of badAnswers) {
@@ -813,5 +815,227 @@ describe("review regressions: D12 cursor validation, ceiling enforcement, stale 
       nowMs = retryAtMs;
       vi.setSystemTime(nowMs);
     }
+  });
+
+  test("requests limit: 3 from compliant outbox for undeclared receivers so advancing cursors preserve legacy inboxDoor 1m -> 2m -> 5m backoff", async () => {
+    vi.useFakeTimers();
+    let nowMs = Date.parse("2026-12-29T12:00:00.000Z");
+    vi.setSystemTime(nowMs);
+
+    const allEvents = Array.from({ length: 6 }, (_, i) => item(`ord-${i + 1}`));
+    const outboxRequests = [];
+    const deliverEnvelopes = [];
+    const BACKOFF_MINUTES = [1, 2, 5, 15, 60];
+
+    // Simulate a pre-upgrade legacy inboxDoor that ignores `part`/`ackProtocol` and clears `blocked` on ANY successful delivery.
+    let bookmark = "0";
+    let blocked = null;
+    const savedIds = [];
+
+    const runtime = fakeRuntime({
+      "legacy-email courier/inbox": (body) => {
+        if (body.op === "wants") {
+          const want = { from: "shop", topic: "order.shipped", after: bookmark, limit: 10 };
+          if (blocked && Date.parse(blocked.retryAt) > Date.now()) want.retryAt = blocked.retryAt;
+          return { success: true, data: { courier: 1, wants: [want] } };
+        }
+        deliverEnvelopes.push({
+          after: body.after,
+          next: body.next,
+          ids: body.items.map((x) => x.id),
+          part: body.part,
+        });
+        if (body.items.some((x) => x.id === "ord-4")) {
+          const failures = blocked && blocked.after === body.after ? blocked.failures + 1 : 1;
+          const delay = BACKOFF_MINUTES[Math.min(failures - 1, BACKOFF_MINUTES.length - 1)] * 60_000;
+          blocked = { after: body.after, failures, retryAt: new Date(Date.now() + delay).toISOString() };
+          return { success: false, error: { code: "DELIVERY_FAILED", message: "DELIVERY_FAILED: Downstream 503 on ord-4" } };
+        }
+        savedIds.push(...body.items.map((x) => x.id));
+        const moved = body.next !== null && body.next !== body.after;
+        if (moved) bookmark = body.next;
+        // Legacy inboxDoor unconditionally cleared blocked on any non-throwing delivery!
+        blocked = null;
+        return { success: true, data: { courier: 1, saved: body.items.length, moved } };
+      },
+      "shop courier/outbox": (body) => {
+        outboxRequests.push({ after: body.after, limit: body.limit });
+        const start = Number(body.after ?? "0");
+        const slice = allEvents.slice(start, start + body.limit);
+        const next = String(start + slice.length);
+        const more = start + slice.length < allEvents.length;
+        return { success: true, data: { courier: 1, items: slice, next, more } };
+      },
+    });
+
+    const expectedMinutes = [1, 2, 5];
+    for (let i = 0; i < expectedMinutes.length; i += 1) {
+      const report = await runCourier(runtime);
+      expect(report.problems).toEqual([
+        { plugin: "legacy-email", code: "DELIVERY_FAILED", route: "courier/inbox", from: "shop", topic: "order.shipped" },
+      ]);
+      expect(bookmark).toBe("3");
+      expect(blocked).not.toBeNull();
+      expect(blocked.after).toBe("3");
+      expect(blocked.failures).toBe(i + 1);
+      const retryAtMs = nowMs + expectedMinutes[i] * 60_000;
+      expect(blocked.retryAt).toBe(new Date(retryAtMs).toISOString());
+
+      nowMs = retryAtMs;
+      vi.setSystemTime(nowMs);
+    }
+
+    // First run fetched ("0", 3) -> ("3", 3); retries fetched only ("3", 3) with advancing cursors and zero split chunks.
+    expect(outboxRequests).toEqual([
+      { after: "0", limit: 3 },
+      { after: "3", limit: 3 },
+      { after: "3", limit: 3 },
+      { after: "3", limit: 3 },
+    ]);
+    expect(deliverEnvelopes).toEqual([
+      { after: "0", next: "3", ids: ["ord-1", "ord-2", "ord-3"], part: undefined },
+      { after: "3", next: "6", ids: ["ord-4", "ord-5", "ord-6"], part: undefined },
+      { after: "3", next: "6", ids: ["ord-4", "ord-5", "ord-6"], part: undefined },
+      { after: "3", next: "6", ids: ["ord-4", "ord-5", "ord-6"], part: undefined },
+    ]);
+    expect(savedIds).toEqual(["ord-1", "ord-2", "ord-3"]);
+  });
+
+  test("stops immediately with unfinished: true and skips 0 items when a non-compliant sender returns 5 items and a legacy inbox answers { saved: 0, moved: false } on chunk 0", async () => {
+    for (const legacyRefusal of [
+      { courier: 1, saved: 0, moved: false },
+      { courier: 1, moved: false },
+    ]) {
+      let bookmark = "0";
+      const deliveredEnvelopes = [];
+      const outboxLimits = [];
+
+      const runtime = fakeRuntime({
+        "legacy-reviews courier/inbox": (body) => {
+          if (body.op === "wants") {
+            return {
+              success: true,
+              data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: bookmark, limit: 10 }] },
+            };
+          }
+          deliveredEnvelopes.push(body.items.map((x) => x.id));
+          return { success: true, data: legacyRefusal };
+        },
+        // Non-compliant sender ignores limit: 3 and returns 5 items anyway.
+        "shop courier/outbox": (body) => {
+          outboxLimits.push(body.limit);
+          return {
+            success: true,
+            data: {
+              courier: 1,
+              items: Array.from({ length: 5 }, (_, i) => item(`s-${i + 1}`)),
+              next: "5",
+              more: false,
+            },
+          };
+        },
+      });
+
+      const report = await runCourier(runtime);
+      expect(outboxLimits).toEqual([3]);
+      // Stopped immediately after chunk 0 refusal; chunk 1 was NEVER delivered and 0 items were skipped.
+      expect(deliveredEnvelopes).toEqual([["s-1", "s-2", "s-3"]]);
+      expect(bookmark).toBe("0");
+      expect(report).toMatchObject({
+        receivers: 1,
+        handoffs: 0,
+        delivered: 0,
+        unfinished: true,
+        problems: [],
+      });
+    }
+
+    // Contrast: an ackProtocol: 1 receiver explicitly acknowledging deduplicated items (`consumedCount: 3, saved: 0`) DOES advance.
+    let ackBookmark = "0";
+    const ackEnvelopes = [];
+    const ackRuntime = fakeRuntime({
+      "updated-reviews courier/inbox": (body) => {
+        if (body.op === "wants") {
+          return {
+            success: true,
+            data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: ackBookmark, limit: 10 }] },
+          };
+        }
+        ackEnvelopes.push(body.items.map((x) => x.id));
+        const isFinal = body.next !== body.after;
+        if (isFinal) {
+          ackBookmark = body.next;
+          return { success: true, data: { courier: 1, ackProtocol: 1, consumedCount: body.items.length, saved: body.items.length, moved: true } };
+        }
+        return { success: true, data: { courier: 1, ackProtocol: 1, consumedCount: body.items.length, saved: 0, moved: false } };
+      },
+      "shop courier/outbox": () => ({
+        success: true,
+        data: {
+          courier: 1,
+          items: Array.from({ length: 5 }, (_, i) => item(`a-${i + 1}`)),
+          next: "5",
+          more: false,
+        },
+      }),
+    });
+    const ackReport = await runCourier(ackRuntime);
+    expect(ackEnvelopes).toEqual([["a-1", "a-2", "a-3"], ["a-4", "a-5"]]);
+    expect(ackBookmark).toBe("5");
+    expect(ackReport).toMatchObject({ handoffs: 1, delivered: 2, unfinished: false, problems: [] });
+  });
+
+  test("OVERSIZED_BATCH recovery shrinks adaptive outbox request limit down to 1 so subsequent fetches ask for cursor-bearing smaller pages directly", async () => {
+    const allEvents = Array.from({ length: 7 }, (_, i) => item(`ov-${i + 1}`));
+    const outboxRequests = [];
+    const deliverEnvelopes = [];
+    const deliveredIds = [];
+    let bookmark = "0";
+
+    const runtime = fakeRuntime({
+      "tight-inbox courier/inbox": (body) => {
+        if (body.op === "wants") {
+          // Stale manifest advertises maxBatchSize: 4, but runtime only accepts 1 item at a time.
+          return {
+            success: true,
+            data: { courier: 1, wants: [{ from: "shop", topic: "order.shipped", after: bookmark, limit: 10, maxBatchSize: 4 }] },
+          };
+        }
+        deliverEnvelopes.push({ count: body.items.length, after: body.after, next: body.next, part: body.part });
+        if (body.items.length > 1) {
+          return { success: false, error: { code: "OVERSIZED_BATCH", message: "OVERSIZED_BATCH: max 1 item" } };
+        }
+        deliveredIds.push(...body.items.map((x) => x.id));
+        const moved = body.next !== null && body.next !== body.after;
+        if (moved) bookmark = body.next;
+        return { success: true, data: { courier: 1, saved: body.items.length, moved } };
+      },
+      "shop courier/outbox": (body) => {
+        outboxRequests.push({ after: body.after, limit: body.limit });
+        const start = Number(body.after ?? "0");
+        const slice = allEvents.slice(start, start + body.limit);
+        const next = String(start + slice.length);
+        const more = start + slice.length < allEvents.length;
+        return { success: true, data: { courier: 1, items: slice, next, more } };
+      },
+    });
+
+    const report = await runCourier(runtime);
+    expect(report).toMatchObject({ receivers: 1, handoffs: 7, delivered: 7, unfinished: false, problems: [] });
+    expect(deliveredIds).toEqual(allEvents.map((e) => e.id));
+    expect(bookmark).toBe("7");
+    // First page asked limit: 4 -> OVERSIZED_BATCH halved 4 -> 2 -> 1 -> subsequent fetches asked limit: 1 directly!
+    expect(outboxRequests).toEqual([
+      { after: "0", limit: 4 },
+      { after: "4", limit: 1 },
+      { after: "5", limit: 1 },
+      { after: "6", limit: 1 },
+    ]);
+    // Subsequent pages ("4" -> "5" -> "6" -> "7") arrived as unsplit cursor-bearing 1-item deliveries.
+    expect(deliverEnvelopes.slice(-3)).toEqual([
+      { count: 1, after: "4", next: "5", part: undefined },
+      { count: 1, after: "5", next: "6", part: undefined },
+      { count: 1, after: "6", next: "7", part: undefined },
+    ]);
   });
 });

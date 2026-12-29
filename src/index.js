@@ -425,17 +425,18 @@ export async function checkSenders(runtime, options = {}) {
   return [...unmountedSenders(outboxes, options?.senders), ...unmappedSenders(outboxes, registrySlugs, options?.senders)];
 }
 
-function peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit) {
+function peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit, maxAcceptLimit = limit) {
   if (hasPair(unknownTopics, senderId, topic)) return { ok: false, code: "UNKNOWN_TOPIC" };
   const entries = cache.get(senderId)?.get(topic)?.get(after);
   if (!entries) return null;
   for (const entry of entries) {
     if (!entry.outcome.ok) {
       // A rejected page can include an oversized item beyond another receiver's limit.
-      if (entry.outcome.code === "BAD_BATCH" && entry.limit !== limit) continue;
+      if (entry.outcome.code === "BAD_BATCH" && (entry.limit !== limit || entry.maxAcceptLimit !== maxAcceptLimit)) continue;
       return entry.outcome;
     }
     const { batch } = entry.outcome;
+    if (batch.items.length > maxAcceptLimit) continue;
     if (entry.limit === limit || (entry.limit >= limit && batch.items.length <= limit) || (entry.limit < limit && !batch.more)) {
       return entry.outcome;
     }
@@ -447,8 +448,8 @@ function peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit) {
  * Fetches one outbox batch, deduplicating identical `(senderId, topic, after)`
  * reads within the same courier run so multiple listeners share one D1 read.
  */
-async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic, after, limit) {
-  const cached = peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit);
+async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic, after, limit, maxAcceptLimit = limit) {
+  const cached = peekCachedOutbox(cache, unknownTopics, senderId, topic, after, limit, maxAcceptLimit);
   if (cached !== null) return cached;
 
   const sent = await knock(runtime, senderId, OUTBOX_ROUTE, JSON.stringify({
@@ -463,7 +464,7 @@ async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic
     if (sent.code === "UNKNOWN_TOPIC") addPair(unknownTopics, senderId, topic);
     outcome = { ok: false, code: sent.code };
   } else {
-    const batch = readBatch(sent.data, limits, limit);
+    const batch = readBatch(sent.data, limits, maxAcceptLimit);
     outcome = batch ? { ok: true, batch } : { ok: false, code: "BAD_BATCH" };
   }
   const byAfter = getOrCreateMap(getOrCreateMap(cache, senderId), topic);
@@ -472,7 +473,7 @@ async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic
     entries = [];
     byAfter.set(after, entries);
   }
-  entries.push({ limit, outcome });
+  entries.push({ limit, maxAcceptLimit, outcome });
   return outcome;
 }
 
@@ -859,7 +860,7 @@ export async function runCourier(runtime, options = {}) {
       if (budget <= 0) {
         const cached = sub.needsAdoption || sub.pendingBatch
           ? null
-          : peekCachedOutbox(outboxCache, unknownTopics, sub.senderId, slot.topic, sub.after, slot.limit);
+          : peekCachedOutbox(outboxCache, unknownTopics, sub.senderId, slot.topic, sub.after, sub.deliverLimit, slot.limit);
         if (
           cached !== null &&
           ((cached.ok && cached.batch.items.length === 0 && (cached.batch.next === null || cached.batch.next === sub.after)) ||
@@ -899,6 +900,7 @@ export async function runCourier(runtime, options = {}) {
           sub.senderId,
           slot.topic,
           sub.after,
+          sub.deliverLimit,
           slot.limit,
         );
         if (!polled.ok) {
@@ -968,11 +970,12 @@ export async function runCourier(runtime, options = {}) {
         if (OVERSIZED_ERROR_CODES.has(given.code) && chunk.length > 1) {
           const nextSize = Math.max(1, Math.floor(chunk.length / 2));
           pending.chunkSize = nextSize;
-          sub.deliverLimit = Math.min(sub.deliverLimit, nextSize);
+          sub.deliverLimit = Math.max(1, Math.min(sub.deliverLimit, nextSize));
           slot.senders.unshift(sub);
           queue.push(slot);
           break;
         }
+        if (OVERSIZED_ERROR_CODES.has(given.code)) sub.deliverLimit = 1;
         sub.pendingBatch = null;
         if (OVERSIZED_ERROR_CODES.has(given.code) || isSplit || pending.more) report.unfinished = true;
         problems.push({ plugin: slot.receiver, code: given.code, route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
@@ -991,12 +994,15 @@ export async function runCourier(runtime, options = {}) {
           const movedFlag = given.data.moved;
           const movedValid = movedFlag === undefined || typeof movedFlag === "boolean";
           const isMoved = movedFlag === true;
+          const isRejected = given.data.rejected === true;
+          const isUnaccepted = given.data.accepted === false;
           const newOffset = Number.isInteger(consumed) ? pending.offset + consumed : -1;
           const completesBatch = newOffset === pending.items.length;
           const cursorValid = !hasCursor || isBookmark(given.data.cursor, limits);
           const badMove =
             !movedValid ||
-            (isMoved && (!completesBatch || (consumed === 0 && chunk.length > 0) || !advanced));
+            (isMoved && (!completesBatch || (consumed === 0 && chunk.length > 0) || !advanced)) ||
+            ((isRejected || isUnaccepted) && consumed > 0);
           const badCursor =
             !cursorValid ||
             (hasCursor && (!completesBatch || !isMoved) && given.data.cursor !== pending.after) ||
@@ -1012,7 +1018,7 @@ export async function runCourier(runtime, options = {}) {
             sub.pendingBatch = null;
             report.unfinished = true;
             problems.push({ plugin: slot.receiver, code: "NOT_A_COURIER_ANSWER", route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
-          } else if (given.data.stale === true) {
+          } else if (given.data.stale === true || isUnaccepted) {
             sub.pendingBatch = null;
             if (isSplit || pending.more) report.unfinished = true;
           } else {
@@ -1023,28 +1029,39 @@ export async function runCourier(runtime, options = {}) {
               report.handoffs += 1;
               report.delivered += carried;
             }
-            pending.offset = newOffset;
+            if (!isRejected) pending.offset = newOffset;
             if (pending.offset < pending.items.length) {
               const remaining = pending.items.length - pending.offset;
               if (consumed === 0 && chunk.length <= 1) {
+                sub.deliverLimit = 1;
                 sub.pendingBatch = null;
                 report.unfinished = true;
-                problems.push({ plugin: slot.receiver, code: "OVERSIZED_BATCH", route: INBOX_ROUTE, from: sub.deliverFrom, topic: slot.topic });
+                problems.push({
+                  plugin: slot.receiver,
+                  code: typeof given.data.code === "string" ? given.data.code : "OVERSIZED_BATCH",
+                  route: INBOX_ROUTE,
+                  from: sub.deliverFrom,
+                  topic: slot.topic,
+                });
               } else {
                 if (consumed === 0) {
-                  const nextSize = hintedMax ? Math.min(hintedMax, chunk.length - 1) : Math.max(1, Math.floor(chunk.length / 2));
+                  const nextSize = hintedMax ? Math.max(1, Math.min(hintedMax, chunk.length - 1)) : Math.max(1, Math.floor(chunk.length / 2));
                   pending.chunkSize = nextSize;
-                  sub.deliverLimit = Math.min(sub.deliverLimit, nextSize);
+                  sub.deliverLimit = Math.max(1, Math.min(sub.deliverLimit, nextSize));
                 } else if (hintedMax) {
-                  pending.chunkSize = Math.min(hintedMax, remaining);
-                  sub.deliverLimit = Math.min(sub.deliverLimit, hintedMax);
+                  const nextLimit = Math.max(1, Math.min(sub.deliverLimit, hintedMax));
+                  pending.chunkSize = Math.min(nextLimit, remaining);
+                  sub.deliverLimit = nextLimit;
                 } else {
-                  pending.chunkSize = Math.min(consumed, pending.chunkSize, remaining);
+                  const nextLimit = Math.max(1, Math.min(sub.deliverLimit, consumed));
+                  pending.chunkSize = Math.min(nextLimit, pending.chunkSize, remaining);
+                  sub.deliverLimit = nextLimit;
                 }
                 if (consumed > 0) pending.sentParts += 1;
                 slot.senders.unshift(sub);
               }
             } else {
+              if (hintedMax !== null) sub.deliverLimit = Math.max(1, Math.min(sub.deliverLimit, hintedMax));
               sub.pendingBatch = null;
               if (stalled) {
                 report.unfinished = true;
@@ -1064,11 +1081,12 @@ export async function runCourier(runtime, options = {}) {
           if (isSplit || pending.more) report.unfinished = true;
         } else if (explicitOversized) {
           if (chunk.length > 1) {
-            const nextSize = hintedMax ? Math.min(hintedMax, chunk.length - 1) : Math.max(1, Math.floor(chunk.length / 2));
+            const nextSize = hintedMax ? Math.max(1, Math.min(hintedMax, chunk.length - 1)) : Math.max(1, Math.floor(chunk.length / 2));
             pending.chunkSize = nextSize;
-            sub.deliverLimit = Math.min(sub.deliverLimit, nextSize);
+            sub.deliverLimit = Math.max(1, Math.min(sub.deliverLimit, nextSize));
             slot.senders.unshift(sub);
           } else {
+            sub.deliverLimit = 1;
             sub.pendingBatch = null;
             report.unfinished = true;
             problems.push({
@@ -1081,18 +1099,23 @@ export async function runCourier(runtime, options = {}) {
           }
         } else if (!isFinalChunk) {
           // Non-final split chunks intentionally keep `next === after` so the bookmark never advances past the durably completed prefix.
-          const carried = Number.isInteger(given.data.saved) && given.data.saved >= 0
+          // Without `ackProtocol: 1`, only `saved > 0` proves durable progress; `{ saved: 0, moved: false }` may be a legacy refusal, so fail closed.
+          const carried = Number.isInteger(given.data.saved) && given.data.saved > 0
             ? Math.min(given.data.saved, chunk.length)
-            : chunk.length;
+            : 0;
           if (carried > 0) {
             budget -= 1;
             report.handoffs += 1;
             report.delivered += carried;
+            pending.offset = end;
+            pending.sentParts += 1;
+            slot.senders.unshift(sub);
+          } else {
+            sub.pendingBatch = null;
+            report.unfinished = true;
           }
-          pending.offset = end;
-          pending.sentParts += 1;
-          slot.senders.unshift(sub);
         } else {
+          if (hintedMax !== null) sub.deliverLimit = Math.max(1, Math.min(sub.deliverLimit, hintedMax));
           const rejected = given.data.moved === false;
           let carried = chunk.length;
           // A refused cursor counts only the items the receiver says it saved.

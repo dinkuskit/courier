@@ -145,7 +145,7 @@ describe("delivering with nobody signed in", () => {
     store = await startStore([sender, archive, reviews, mail]);
     await ship(1, 3);
     const first = await runCourier(store.runtime, { limits: { itemBytes: 1024 } });
-    expect(reads).toEqual([[null, 50], [null, 2], ["2", 2]]); // Archive and Reviews share the rejected read.
+    expect(reads).toEqual([[null, 3], [null, 2], ["2", 2]]); // Archive and Reviews share the rejected safe-capped read.
     expect(first.problems.map(problem => problem.code)).toEqual(["BAD_BATCH", "BAD_BATCH", "BAD_BATCH"]);
     expect(await reviewsBookmark()).toBeNull();
     expect(mailed).toEqual(["order-1", "order-2"]);
@@ -194,12 +194,12 @@ describe("delivering with nobody signed in", () => {
     expect(await reviewsBookmark()).toEqual({ mark: "4", sender: SHOP });
   });
 
-  test("a backlog pre-splits safely, stops at the run's limit, and drains completely across runs without losing items", async () => {
+  test("a backlog fetches safe cursor-bearing pages, stops at the run's limit, and drains completely across runs without redelivering", async () => {
     await ship(1, 10);
     const first = await runCourier(store.runtime, { limits: { handoffsPerRun: 2 } });
     expect(first).toMatchObject({ handoffs: 2, delivered: 6, unfinished: true });
-    // Bookmark stays at null until the entire 10-item page is durably completed; already-saved prefix deduplicates cleanly.
-    expect(await reviewsBookmark()).toBeNull();
+    // Compliant outbox returns cursor-bearing 3-item pages so bookmark advances cleanly after each handoff.
+    expect(await reviewsBookmark()).toEqual({ mark: "6", sender: SHOP });
     const second = await runCourier(store.runtime, { limits: { handoffsPerRun: 2 } });
     expect(second).toMatchObject({ handoffs: 2, delivered: 4, unfinished: false });
     expect(await invites()).toHaveLength(10);
