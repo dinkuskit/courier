@@ -79,24 +79,29 @@ import { checkSenders } from "@dinkuskit/courier";
 const problems = await withEmDashRuntime((runtime) => checkSenders(runtime, { senders }));
 ```
 
-**Node (local / self-hosted).** When running without Cloudflare Cron Triggers,
-use `startCourierRunner` to poll on a bounded interval (default `60_000` ms,
-clamped to `[50, 3_600_000]`) with overlap protection, `.unref()` so Node
-exits cleanly, error isolation, and graceful `stop()`, and inspect queue or
-delivery failures with `courierHealth`:
+**Node (local / self-hosted).** Use `@dinkuskit/courier` 0.3.0 or later for
+the runner and health helpers. Start one runner in long-lived Astro server
+code, not per request or in a standalone Node script. Import `withEmDashRuntime`
+there so Astro resolves EmDash's virtual modules. Pass it and any `senders`
+map to both calls:
 
 ```ts
 import { courierHealth, startCourierRunner } from "@dinkuskit/courier/store";
+import { withEmDashRuntime } from "emdash/middleware";
 
-const runner = startCourierRunner({ intervalMs: 60_000, immediate: true });
-const health = await courierHealth({ runner, inspectRuntime: true });
-// On shutdown:
-await runner.stop();
+const store = { withEmDashRuntime }; // Add senders here for a config-mounted outbox.
+const runner = startCourierRunner({ ...store, intervalMs: 60_000, immediate: true });
+
+export const readHealth = () => courierHealth({ ...store, runner });
+export const stopCourier = () => runner.stop(); // Await this on shutdown.
 ```
 
+The timer skips overlapping ticks and lets Node exit by default.
 `courierHealth` reports `status` (`"healthy" | "degraded" | "unhealthy"`),
 `lastTickAt`, sanitized `lastError`, pending backlog counts, blocked lanes,
 `problems`, and `wiring` without exposing raw item payloads, secrets, or PII.
+Check `problems` before trusting a zero count: `INSPECT_UNSUPPORTED` means
+the inbox couldn't be checked, not that delivery failed or it caught up.
 See [docs/doors.md](docs/doors.md#local-node-runner-and-health-inspection) for
 the full options.
 

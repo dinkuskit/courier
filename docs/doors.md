@@ -342,19 +342,32 @@ the same `(from, topic)` without blocking `courierTick()`, and relies on the
 
 When running outside Cloudflare Workers (such as local Node development), stores
 do not receive minute Cron Triggers. `@dinkuskit/courier/store` provides an
-opt-in Node interval runner and a programmatic health snapshot helper:
+opt-in Node interval runner and a programmatic health snapshot helper.
+
+Start the runner once in your long-lived Astro server. If Node loads the
+installed Courier package outside Astro's bundle, its default import of
+`emdash/middleware` can fail with `Received protocol 'virtual:'`. Import the
+helper in Astro server code instead. Use the same options for inspection:
+`runner` supplies timing and results, not the runtime or the sender map.
 
 ```ts
 import { courierHealth, startCourierRunner } from "@dinkuskit/courier/store";
+import { withEmDashRuntime } from "emdash/middleware";
 
+const store = {
+  withEmDashRuntime,
+  // For a config-mounted sender, also pass the id used to mount it:
+  // senders: { "dinkus-commerce": COMMERCE_PLUGIN_ID },
+};
 const runner = startCourierRunner({
+  ...store,
   intervalMs: 60_000, // clamped to [50, 3_600_000]
   unref: true,        // default: true, so Node exits cleanly
   immediate: false,   // set true to run one tick right away
 });
 
-const health = await courierHealth({ runner, inspectRuntime: true });
-await runner.stop(); // clears the timer and awaits any in-flight tick
+export const readHealth = () => courierHealth({ ...store, runner });
+export const stopCourier = () => runner.stop(); // Await this on shutdown.
 ```
 
 - **Overlap & crash protection:** `startCourierRunner` guards ticks with an
@@ -365,11 +378,14 @@ await runner.stop(); // clears the timer and awaits any in-flight tick
   `inspectCourierHealth(runtime, options)` (from `@dinkuskit/courier`) and
   `courierHealth(options)` (from `@dinkuskit/courier/store`) report `status`
   (`"healthy" | "degraded" | "unhealthy"`), `doors`, `pending` counts, `blocked`
-  lanes, `problems`, `wiring`, `lastTickAt`, and sanitized `lastError` summaries.
-  Neither helper calls `deliver`, advances bookmarks, writes `lastVisit`, or
-  exposes raw item payloads, secrets, or PII. Both inspect inboxes via the
-  read-only `op: "inspect"` operation and report older inboxes that refuse it as
-  `INSPECT_UNSUPPORTED` without falling back to `wants`.
+  lanes, `problems` and `wiring`. `courierHealth` adds `lastTickAt` and a
+  sanitized `lastError`. Neither helper calls `deliver`, advances bookmarks,
+  writes `lastVisit`, or exposes raw item payloads, secrets, or PII.
+- **Reading the result:** An inbox that refuses `op: "inspect"` can still
+  accept deliveries. `INSPECT_UNSUPPORTED` makes the snapshot `unhealthy`
+  and leaves that inbox out of the pending count. Check `runner.health()`
+  for the last run's result. Don't substitute `wants` for `inspect`: it can
+  record a visit.
 
 ### Inventory & bidirectional sync rule
 
