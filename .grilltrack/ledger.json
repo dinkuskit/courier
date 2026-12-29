@@ -288,6 +288,50 @@
       "superseded_by": null,
       "updated_at": "2026-12-29T11:23:30+00:00",
       "verification_ref": null
+    },
+    {
+      "baseline_ref": null,
+      "candidate_refs": [],
+      "choice": "The courier caps undeclared receivers at SAFE_DEFAULT_DELIVER_ITEMS = 3 items per delivery (honoring receiver-declared maxBatchSize up to 100 and store-lowered limits.deliverItemsPerHandoff) and passes that effective ceiling as the courier/outbox request limit so compliant senders return cursor-bearing small pages. Wants advertise capabilities (pre-split-v1, ack-prefix-v1) and defaultMaxBatchSize; deliveries carry a deterministic SHA-256 deliveryId and ackProtocol: 1 for fail-closed prefix acknowledgement. inboxDoor enforces maxBatchSize before touching KV, rejecting larger envelopes with OVERSIZED_BATCH. On OVERSIZED_BATCH recovery before any items are consumed, the courier halves the lane's deliverLimit (or applies maxBatchSize down to 1), discards pendingBatch, and refetches a smaller cursor-bearing page directly from courier/outbox, falling back to in-memory chunking only when a sender ignores limit or after an ackProtocol: 1 prefix is consumed.",
+      "context_ref": "file:docs/doors.md",
+      "created_at": "2026-12-29T17:02:44+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [
+        "courier-doors-20261122",
+        "courier-limits-20261122"
+      ],
+      "domain": "courier-doors",
+      "history": [
+        {
+          "at": "2026-12-29T17:02:44+00:00",
+          "choice": "The courier caps undeclared receivers at SAFE_DEFAULT_DELIVER_ITEMS = 3 items per delivery (honoring receiver-declared maxBatchSize up to 100 and store-lowered limits.deliverItemsPerHandoff) and passes that effective ceiling as the courier/outbox request limit so compliant senders return cursor-bearing small pages. Wants advertise capabilities (pre-split-v1, ack-prefix-v1) and defaultMaxBatchSize; deliveries carry a deterministic SHA-256 deliveryId and ackProtocol: 1 for fail-closed prefix acknowledgement. inboxDoor enforces maxBatchSize before touching KV, rejecting larger envelopes with OVERSIZED_BATCH. On OVERSIZED_BATCH recovery before any items are consumed, the courier halves the lane's deliverLimit (or applies maxBatchSize down to 1), discards pendingBatch, and refetches a smaller cursor-bearing page directly from courier/outbox, falling back to in-memory chunking only when a sender ignores limit or after an ackProtocol: 1 prefix is consumed.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "courier-pre-split-and-oversized-recovery-20261229",
+      "implementation_ref": null,
+      "question": "How should the courier bound outgoing delivery envelopes and recover from OVERSIZED_BATCH refusals so sandboxed receivers stay within per-route bridge call budgets across mixed-version rollouts?",
+      "rationale": "Owner approved on 2026-12-29 to protect sandboxed receivers from exceeding EmDash per-route bridge call budgets during mixed-version rollouts, prevent duplicate replays or stalled cursors after transient failures during oversized recovery, and keep legacy receivers fail-closed on non-final refusals.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2026-12-29T17:02:44+00:00",
+      "verification_ref": null
     }
   ],
   "last_activation": {
@@ -301,5 +345,5 @@
   "status": "active",
   "title": "DinkusKit courier v1",
   "track_id": "courier-v1",
-  "updated_at": "2026-12-29T11:23:30+00:00"
+  "updated_at": "2026-12-29T17:02:44+00:00"
 }

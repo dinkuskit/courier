@@ -9,6 +9,8 @@ import {
   type CourierStoreHealth,
 } from "@dinkuskit/courier/store";
 import {
+  COURIER_CAPABILITIES,
+  SAFE_DEFAULT_DELIVER_ITEMS,
   checkSenders,
   inspectCourierHealth,
   runCourier,
@@ -18,12 +20,14 @@ import {
 } from "@dinkuskit/courier";
 
 export const stateKey: "courier:state" = INBOX_STATE_KEY;
+export const defaultDeliverCap: 3 = SAFE_DEFAULT_DELIVER_ITEMS;
+export const capabilities: readonly ["pre-split-v1", "ack-prefix-v1"] = COURIER_CAPABILITIES;
 
 const outbox = outboxDoor({
   "order.shipped": async ({ after, limit }) => ({ items: [], next: after, more: limit < 0 }),
 });
 const inbox = inboxDoor({
-  wants: [{ from: "*", topic: "order.shipped" }, { from: "dinkus-commerce", topic: "order.paid" }],
+  wants: [{ from: "*", topic: "order.shipped", maxBatchSize: 3 }, { from: "dinkus-commerce", topic: "order.paid" }],
   deliver: async ({ items }) => items.length,
 });
 export const routes = { "courier/outbox": outbox, "courier/inbox": inbox };
