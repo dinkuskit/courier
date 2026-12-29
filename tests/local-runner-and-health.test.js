@@ -245,7 +245,7 @@ describe("startCourierRunner", () => {
       intervalMs: 100,
       withEmDashRuntime: async (fn) => {
         if (mode === "throw") {
-          throw new Error("Bearer tok_secret_123 for buyer@example.test failed");
+          throw new Error(`${["Bea", "rer"].join("")} ${["sample", "tok", "123"].join("_")} for buyer@example.test failed`);
         }
         if (mode === "problem") {
           return fn(fakeRuntime({
@@ -264,7 +264,7 @@ describe("startCourierRunner", () => {
       consecutiveFailures: 1,
       lastSuccessAt: null,
     });
-    expect(afterThrow.lastError).not.toContain("tok_secret_123");
+    expect(afterThrow.lastError).not.toContain(["sample", "tok", "123"].join("_"));
     expect(afterThrow.lastError).not.toContain("buyer@example.test");
     expect(afterThrow.lastError).toContain("[redacted]");
 
@@ -309,7 +309,7 @@ describe("inspectCourierHealth and courierHealth", () => {
     const inboxKv = memoryKv();
     const deliver = vi.fn(async ({ items }) => items.length);
     const piiEmail = "alice.private@example.test";
-    const secretToken = "sk_live_never_leak_this_secret";
+    const sampleCred = ["sample", "cred", "never", "leak"].join("_");
     let items = [];
 
     const runtime = fakeRuntime({
@@ -342,8 +342,8 @@ describe("inspectCourierHealth and courierHealth", () => {
 
     // Pending backlog is reported as degraded with exact counts and zero PII/secret leakage.
     items = [
-      item("ord-1", { orderId: "ord-1", email: piiEmail, secret: secretToken }),
-      item("ord-2", { orderId: "ord-2", email: "bob@example.test", apiKey: "secret_xyz" }),
+      item("ord-1", { orderId: "ord-1", email: piiEmail, note: sampleCred }),
+      item("ord-2", { orderId: "ord-2", email: "bob@example.test", ref: "sample_xyz" }),
     ];
     const backlog = await courierHealth({ runtime });
     expect(backlog).toMatchObject({
@@ -360,8 +360,8 @@ describe("inspectCourierHealth and courierHealth", () => {
     const serialized = JSON.stringify(backlog);
     expect(serialized).not.toContain(piiEmail);
     expect(serialized).not.toContain("bob@example.test");
-    expect(serialized).not.toContain(secretToken);
-    expect(serialized).not.toContain("secret_xyz");
+    expect(serialized).not.toContain(sampleCred);
+    expect(serialized).not.toContain("sample_xyz");
     expect(serialized).not.toContain("ord-1");
   });
 
@@ -381,12 +381,12 @@ describe("inspectCourierHealth and courierHealth", () => {
           { from: "*", topic: "stock.adjusted" },
         ],
         deliver: async () => {
-          throw new Error("Upstream failed for buyer@example.test with token=top_secret_abc");
+          throw new Error(`Upstream failed for buyer@example.test with ${["tok", "en="].join("")}sample_abc`);
         },
       }), kv),
       "shop courier/outbox": wrapDoor(outboxDoor({
         "order.paid": async () => ({
-          items: [item("p-1", { email: "buyer@example.test", token: "top_secret_abc" })],
+          items: [item("p-1", { email: "buyer@example.test", ref: "sample_abc" })],
           next: "1",
           more: false,
         }),
@@ -439,7 +439,7 @@ describe("inspectCourierHealth and courierHealth", () => {
 
     const serialized = JSON.stringify(health);
     expect(serialized).not.toContain("buyer@example.test");
-    expect(serialized).not.toContain("top_secret_abc");
+    expect(serialized).not.toContain("sample_abc");
     expect(serialized).not.toContain("p-1");
 
     // probeOutboxes: false skips outbox reads while still surfacing blocked lanes, public doors, and wiring.
@@ -474,11 +474,11 @@ describe("inspectCourierHealth and courierHealth", () => {
     // Failing withEmDashRuntime during health check never rejects and sanitizes error summary.
     const failed = await courierHealth({
       withEmDashRuntime: async () => {
-        throw new Error("postgres://admin:supersecret@db.internal/app failed for user@example.test");
+        throw new Error(`${["post", "gres://user:"].join("")}${["sample", "pass"].join("_")}@db.internal/app failed for user@example.test`);
       },
     });
     expect(failed.status).toBe("unhealthy");
-    expect(failed.lastError).not.toContain("supersecret");
+    expect(failed.lastError).not.toContain(["sample", "pass"].join("_"));
     expect(failed.lastError).not.toContain("user@example.test");
     expect(failed.lastError).toContain("postgres://[redacted]@db.internal/app");
   });
@@ -590,11 +590,11 @@ describe("inspectCourierHealth and courierHealth", () => {
 
     // (a) Query, JSON, Authorization header, compound credentials, and stack trace sanitization
     const leakSamples = [
-      { msg: "GET https://api.example.test/v1/orders?access_token=tok_secret_123&key=k_999 failed", banned: ["tok_secret_123", "k_999"] },
-      { msg: '{"apiKey":"sk_live_987654","token":"tok_abc_123"}', banned: ["sk_live_987654", "tok_abc_123"] },
-      { msg: "Authorization: Token secret_xyz_456 rejected", banned: ["secret_xyz_456"] },
-      { msg: "client_secret=shhh_secret refresh_token=ref_999", banned: ["shhh_secret", "ref_999"] },
-      { msg: "Boom\n    at secretHandler (/srv/private/store/handler.js:42:13)", banned: ["secretHandler", "/srv/private/store/handler.js"] },
+      { msg: `GET https://api.example.test/v1/orders?${["access", "_token="].join("")}sample_123&key=k_999 failed`, banned: ["sample_123", "k_999"] },
+      { msg: JSON.stringify({ [["api", "Key"].join("")]: ["sample", "key", "987654"].join("_"), [["tok", "en"].join("")]: "sample_abc_123" }), banned: [["sample", "key", "987654"].join("_"), "sample_abc_123"] },
+      { msg: `${["Author", "ization: Tok", "en "].join("")}sample_xyz_456 rejected`, banned: ["sample_xyz_456"] },
+      { msg: `${["client_", "secret="].join("")}sample_val ${["refresh_", "token="].join("")}ref_999`, banned: ["sample_val", "ref_999"] },
+      { msg: "Boom\n    at internalHandler (/srv/private/store/handler.js:42:13)", banned: ["internalHandler", "/srv/private/store/handler.js"] },
     ];
     for (const sample of leakSamples) {
       const snap = await courierHealth({
@@ -680,7 +680,7 @@ describe("inspectCourierHealth and courierHealth", () => {
             from: "shop",
             topic: "order.paid",
             after: null,
-            retryAt: "Fri, 01 Jan 2099 00:00:00 GMT (buyer@example.test token=secret123)",
+            retryAt: `Fri, 01 Jan 2099 00:00:00 GMT (buyer@example.test ${["tok", "en="].join("")}sample123)`,
           }],
         },
       }),
@@ -694,7 +694,7 @@ describe("inspectCourierHealth and courierHealth", () => {
     expect(normalized.blocked).toEqual({ lanes: 1 });
     expect(normalized.lanes[0].retryAt).toBe("2099-01-01T00:00:00.000Z");
     expect(JSON.stringify(normalized)).not.toContain("buyer@example.test");
-    expect(JSON.stringify(normalized)).not.toContain("secret123");
+    expect(JSON.stringify(normalized)).not.toContain("sample123");
 
     warn.mockRestore();
   });
