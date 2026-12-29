@@ -1,7 +1,21 @@
 // Compile-time checks that the declared types fit how a plugin and a store use them.
 import { INBOX_STATE_KEY, inboxDoor, outboxDoor, courierStatus, type CourierStatus } from "@dinkuskit/courier/doors";
-import { courierKick, courierScheduled } from "@dinkuskit/courier/store";
-import { checkSenders, runCourier, type CourierReport, type SenderProblem } from "@dinkuskit/courier";
+import {
+  courierHealth,
+  courierKick,
+  courierScheduled,
+  startCourierRunner,
+  type CourierRunner,
+  type CourierStoreHealth,
+} from "@dinkuskit/courier/store";
+import {
+  checkSenders,
+  inspectCourierHealth,
+  runCourier,
+  type CourierHealthSnapshot,
+  type CourierReport,
+  type SenderProblem,
+} from "@dinkuskit/courier";
 
 export const stateKey: "courier:state" = INBOX_STATE_KEY;
 
@@ -27,6 +41,18 @@ export async function run(runtime: Parameters<typeof runCourier>[0]): Promise<Co
 export async function wiring(runtime: Parameters<typeof checkSenders>[0]): Promise<string[]> {
   const problems: SenderProblem[] = await checkSenders(runtime, { senders: { "dinkus-commerce": "r_gshdrqaldna3r7sn" } });
   return problems.map((problem) => (problem.code === "SENDER_NOT_MOUNTED" ? problem.from : problem.plugin));
+}
+
+export async function health(runtime: Parameters<typeof inspectCourierHealth>[0]): Promise<{
+  snapshot: CourierHealthSnapshot;
+  store: CourierStoreHealth;
+  runner: CourierRunner;
+}> {
+  const runner = startCourierRunner({ intervalMs: 60_000, unref: true, immediate: false });
+  const snapshot = await inspectCourierHealth(runtime, { senders: { "dinkus-commerce": "r_gshdrqaldna3r7sn" } });
+  const store = await courierHealth({ runner, runtime });
+  await runner.stop();
+  return { snapshot, store, runner };
 }
 
 export const customRuntime: Parameters<typeof runCourier>[0] = {

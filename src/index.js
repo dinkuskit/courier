@@ -206,7 +206,9 @@ function readWants(data, limits, now) {
       entry.revisions = isRecord(want.revisions) ? readSenders(want.revisions, limits, isRevision) : undefined;
       entry.blocked = new Set(Array.isArray(want.blocked) ? want.blocked.filter((sender) => isName(sender, limits)) : []);
     } else {
-      entry.backedOff = typeof want.retryAt === "string" && Date.parse(want.retryAt) > now;
+      const retryAtMs = typeof want.retryAt === "string" ? Date.parse(want.retryAt) : Number.NaN;
+      entry.backedOff = Number.isFinite(retryAtMs) && retryAtMs > now;
+      if (entry.backedOff) entry.retryAt = new Date(retryAtMs).toISOString();
       if (Object.hasOwn(want, "sender")) entry.sender = isName(want.sender, limits) ? want.sender : null;
       if (Object.hasOwn(want, "revision") && isRevision(want.revision)) entry.revision = want.revision;
     }
@@ -398,17 +400,286 @@ async function pollOutbox(runtime, cache, unknownTopics, limits, senderId, topic
   return outcome;
 }
 
+function resolveLimits(options) {
+  // The locked limits are ceilings: a store may only lower them.
+  return Object.fromEntries(Object.entries(DEFAULT_LIMITS).map(([name, ceiling]) => {
+    const asked = options?.limits?.[name];
+    return [name, Number.isInteger(asked) && asked > 0 ? Math.min(asked, ceiling) : ceiling];
+  }));
+}
+
+function planReceiverSlots(wants, {
+  outboxes,
+  senders,
+  names,
+  explicitSenders,
+  receiver,
+  filterTopic = null,
+  filterFrom = null,
+  targetSenderId = null,
+  includeBlocked = false,
+  problems,
+  onUnresolved = null,
+}) {
+  const explicitPairs = new Map();
+  const receiverWants = wants.filter((want) => filterTopic === null || want.topic === filterTopic);
+  const receiverSlots = [];
+
+  // Resolve explicit sender names first so a sibling wildcard want on the same topic skips them.
+  for (const want of receiverWants) {
+    if (want.from === "*") continue;
+    want.resolved = resolveSender(want.from, senders, names, explicitSenders);
+    if (want.resolved.ok) addPair(explicitPairs, want.resolved.id, want.topic);
+  }
+
+  for (const want of receiverWants) {
+    if (want.from === "*") {
+      const candidates = targetSenderId !== null ? [targetSenderId] : outboxes;
+      const eligible = new Set();
+      for (const senderId of candidates) {
+        if (senderId === receiver || hasPair(explicitPairs, senderId, want.topic)) continue;
+        if (!includeBlocked && want.blocked.has(senderId)) continue;
+        eligible.add(senderId);
+      }
+      // Check unseen senders first, then least-recently-moved senders from `want.cursors` so tail senders never starve across runs.
+      const ordered = [];
+      for (const senderId of eligible) {
+        if (!want.cursors.has(senderId)) ordered.push(senderId);
+      }
+      for (const senderId of want.cursors.keys()) {
+        if (eligible.has(senderId)) ordered.push(senderId);
+      }
+      const slotSenders = ordered.map((senderId) => ({
+        senderId,
+        deliverFrom: senderId,
+        after: want.cursors.has(senderId) ? want.cursors.get(senderId) : want.after,
+        revision: want.revisions && (want.revisions.get(senderId) ?? null),
+        needsAdoption: false,
+        barePages: 0,
+        wildcard: true,
+        blocked: want.blocked.has(senderId),
+        retryAt: null,
+      }));
+      if (slotSenders.length > 0) {
+        receiverSlots.push({ receiver, topic: want.topic, limit: want.limit, senders: slotSenders });
+      }
+    } else {
+      const { resolved, revision } = want;
+      if (!resolved.ok) {
+        if (targetSenderId === null || want.from === filterFrom) {
+          problems.push({ plugin: receiver, code: resolved.code, from: want.from, topic: want.topic });
+          if (onUnresolved) onUnresolved(want, resolved.code);
+        }
+        continue;
+      }
+      if (targetSenderId !== null && resolved.id !== targetSenderId) continue;
+      if (!includeBlocked && want.backedOff) continue;
+      let after = want.after;
+      let needsAdoption = false;
+      if (typeof want.sender === "string" && want.sender !== resolved.id) {
+        // This cursor was saved for a different outbox. The new one starts from the beginning.
+        after = null;
+      } else if (want.sender === null && after !== null) {
+        needsAdoption = true;
+      }
+      receiverSlots.push({
+        receiver,
+        topic: want.topic,
+        limit: want.limit,
+        senders: [{
+          senderId: resolved.id,
+          deliverFrom: want.from,
+          after,
+          revision,
+          needsAdoption,
+          barePages: 0,
+          wildcard: false,
+          blocked: want.backedOff,
+          retryAt: want.backedOff ? want.retryAt : null,
+        }],
+      });
+    }
+  }
+  return receiverSlots;
+}
+
+/**
+ * Inspects store-wide courier health read-only (doors, wiring, backed-off
+ * lanes, and pending outbox backlog) without calling `deliver`, advancing
+ * bookmarks, writing `lastVisit`, or exposing item payloads or PII.
+ */
+export async function inspectCourierHealth(runtime, options = {}) {
+  const limits = resolveLimits(options);
+  const { outboxes, inboxes, problems } = findDoors(runtime);
+  const wiring = unmountedSenders(outboxes, options?.senders);
+  const now = Date.now();
+  const checkedAt = new Date(now).toISOString();
+  const lanes = [];
+  let blockedLanes = 0;
+  let pendingItems = 0;
+  let pendingLanes = 0;
+  let pendingMore = false;
+
+  if (inboxes.length === 0) {
+    const status = problems.length > 0 || wiring.length > 0 ? "unhealthy" : "healthy";
+    return {
+      status,
+      checkedAt,
+      doors: { outboxes: outboxes.length, inboxes: 0 },
+      pending: { items: 0, lanes: 0, more: false },
+      blocked: { lanes: 0 },
+      problems,
+      wiring,
+      lanes,
+    };
+  }
+
+  const senders = new Set(outboxes);
+  const registrySlugs = outboxes.length > 0 ? await readRegistrySlugs(runtime) : new Map();
+  const names = nameSenders(senders, registrySlugs);
+  const wantsBody = JSON.stringify({ courier: COURIER_VERSION, op: "wants", kick: true });
+  const slots = [];
+
+  for (const receiver of inboxes) {
+    const asked = await knock(runtime, receiver, INBOX_ROUTE, wantsBody);
+    if (!asked.ok) {
+      if (asked.code !== "NOT_FOUND") problems.push({ plugin: receiver, code: asked.code, route: INBOX_ROUTE });
+      continue;
+    }
+    const wants = readWants(asked.data, limits, now);
+    if (!wants) {
+      problems.push({ plugin: receiver, code: "BAD_WANTS", route: INBOX_ROUTE });
+      continue;
+    }
+    slots.push(...planReceiverSlots(wants, {
+      outboxes,
+      senders,
+      names,
+      explicitSenders: options?.senders,
+      receiver,
+      includeBlocked: true,
+      problems,
+      onUnresolved: (want, code) => {
+        lanes.push({
+          receiver,
+          from: want.from,
+          sender: null,
+          topic: want.topic,
+          state: "error",
+          pending: 0,
+          more: false,
+          code,
+        });
+      },
+    }));
+  }
+
+  if (problems.some((problem) => problem.code === "SENDER_MISSING")) {
+    wiring.push(...unmappedSenders(outboxes, registrySlugs, options?.senders));
+  }
+
+  const probeOutboxes = options?.probeOutboxes !== false;
+  const outboxCache = new Map();
+  const unknownTopics = new Map();
+
+  for (const slot of slots) {
+    for (const sub of slot.senders) {
+      if (!probeOutboxes) {
+        if (sub.blocked) blockedLanes += 1;
+        lanes.push({
+          receiver: slot.receiver,
+          from: sub.deliverFrom,
+          sender: sub.senderId,
+          topic: slot.topic,
+          state: sub.blocked ? "blocked" : "idle",
+          pending: 0,
+          more: false,
+          ...(sub.retryAt ? { retryAt: sub.retryAt } : {}),
+        });
+        continue;
+      }
+
+      const polled = await pollOutbox(
+        runtime,
+        outboxCache,
+        unknownTopics,
+        limits,
+        sub.senderId,
+        slot.topic,
+        sub.after,
+        slot.limit,
+      );
+      if (!polled.ok) {
+        if (sub.wildcard && polled.code === "UNKNOWN_TOPIC" && !sub.blocked) continue;
+        if (sub.blocked) blockedLanes += 1;
+        problems.push({ plugin: sub.senderId, code: polled.code, route: OUTBOX_ROUTE, topic: slot.topic });
+        lanes.push({
+          receiver: slot.receiver,
+          from: sub.deliverFrom,
+          sender: sub.senderId,
+          topic: slot.topic,
+          state: sub.blocked ? "blocked" : "error",
+          pending: 0,
+          more: false,
+          code: polled.code,
+          ...(sub.retryAt ? { retryAt: sub.retryAt } : {}),
+        });
+        continue;
+      }
+
+      const { batch } = polled;
+      const advanced = batch.next !== null && batch.next !== sub.after;
+      const stalled = (batch.items.length === 0 && !advanced && batch.more) ||
+        (batch.items.length > 0 && batch.more === true && !advanced);
+      if (stalled) problems.push({ plugin: sub.senderId, code: "STALLED", route: OUTBOX_ROUTE, topic: slot.topic });
+      if (sub.blocked) blockedLanes += 1;
+
+      const count = batch.items.length;
+      const hasPending = count > 0 || (advanced && batch.more) || stalled;
+      if (hasPending) {
+        pendingItems += count;
+        pendingLanes += 1;
+      }
+      if (batch.more) pendingMore = true;
+
+      const state = stalled ? "stalled" : sub.blocked ? "blocked" : hasPending ? "pending" : "idle";
+      lanes.push({
+        receiver: slot.receiver,
+        from: sub.deliverFrom,
+        sender: sub.senderId,
+        topic: slot.topic,
+        state,
+        pending: count,
+        more: batch.more === true,
+        ...(sub.retryAt ? { retryAt: sub.retryAt } : {}),
+        ...(stalled ? { code: "STALLED" } : {}),
+      });
+    }
+  }
+
+  const hasFailures = blockedLanes > 0 || problems.length > 0 || wiring.length > 0;
+  const hasBacklog = pendingItems > 0 || pendingMore;
+  const status = hasFailures ? "unhealthy" : hasBacklog ? "degraded" : "healthy";
+
+  return {
+    status,
+    checkedAt,
+    doors: { outboxes: outboxes.length, inboxes: inboxes.length },
+    pending: { items: pendingItems, lanes: pendingLanes, more: pendingMore },
+    blocked: { lanes: blockedLanes },
+    problems,
+    wiring,
+    lanes,
+  };
+}
+
 /**
  * One courier run: ask every receiver what it wants, then round-robin one batch
  * per `(receiver, want)` lane per pass while sharing identical outbox reads.
  * Never throws for a plugin's answer; every problem is in the report.
  */
 export async function runCourier(runtime, options = {}) {
-  // The locked limits are ceilings: a store may only lower them.
-  const limits = Object.fromEntries(Object.entries(DEFAULT_LIMITS).map(([name, ceiling]) => {
-    const asked = options.limits?.[name];
-    return [name, Number.isInteger(asked) && asked > 0 ? Math.min(asked, ceiling) : ceiling];
-  }));
+  const limits = resolveLimits(options);
   const { outboxes, inboxes, problems } = findDoors(runtime);
   const report = { receivers: 0, handoffs: 0, delivered: 0, unfinished: false, problems, wiring: [] };
   const filterTopic = typeof options.topic === "string" && options.topic.length > 0 ? options.topic : null;
@@ -452,79 +723,18 @@ export async function runCourier(runtime, options = {}) {
     }
     report.receivers += 1;
 
-    const explicitPairs = new Map();
-    const receiverWants = wants.filter((want) => filterTopic === null || want.topic === filterTopic);
-    const receiverSlots = [];
-
-    // Resolve explicit sender names first so a sibling wildcard want on the same topic skips them.
-    for (const want of receiverWants) {
-      if (want.from === "*") continue;
-      want.resolved = resolveSender(want.from, senders, names, options.senders);
-      if (want.resolved.ok) addPair(explicitPairs, want.resolved.id, want.topic);
-    }
-
-    for (const want of receiverWants) {
-      if (want.from === "*") {
-        const candidates = targetSenderId !== null ? [targetSenderId] : outboxes;
-        const eligible = new Set();
-        for (const senderId of candidates) {
-          if (senderId === receiver || want.blocked.has(senderId) || hasPair(explicitPairs, senderId, want.topic)) continue;
-          eligible.add(senderId);
-        }
-        // Check unseen senders first, then least-recently-moved senders from `want.cursors` so tail senders never starve across runs.
-        const ordered = [];
-        for (const senderId of eligible) {
-          if (!want.cursors.has(senderId)) ordered.push(senderId);
-        }
-        for (const senderId of want.cursors.keys()) {
-          if (eligible.has(senderId)) ordered.push(senderId);
-        }
-        const slotSenders = ordered.map((senderId) => ({
-          senderId,
-          deliverFrom: senderId,
-          after: want.cursors.has(senderId) ? want.cursors.get(senderId) : want.after,
-          revision: want.revisions && (want.revisions.get(senderId) ?? null),
-          needsAdoption: false,
-          barePages: 0,
-          wildcard: true,
-        }));
-        if (slotSenders.length > 0) {
-          receiverSlots.push({ receiver, topic: want.topic, limit: want.limit, senders: slotSenders });
-        }
-      } else {
-        const { resolved, revision } = want;
-        if (!resolved.ok) {
-          if (targetSenderId === null || want.from === filterFrom) {
-            problems.push({ plugin: receiver, code: resolved.code, from: want.from, topic: want.topic });
-          }
-          continue;
-        }
-        if (targetSenderId !== null && resolved.id !== targetSenderId) continue;
-        if (want.backedOff) continue;
-        let after = want.after;
-        let needsAdoption = false;
-        if (typeof want.sender === "string" && want.sender !== resolved.id) {
-          // This cursor was saved for a different outbox. The new one starts from the beginning.
-          after = null;
-        } else if (want.sender === null && after !== null) {
-          needsAdoption = true;
-        }
-        receiverSlots.push({
-          receiver,
-          topic: want.topic,
-          limit: want.limit,
-          senders: [{
-            senderId: resolved.id,
-            deliverFrom: want.from,
-            after,
-            revision,
-            needsAdoption,
-            barePages: 0,
-            wildcard: false,
-          }],
-        });
-      }
-    }
+    const receiverSlots = planReceiverSlots(wants, {
+      outboxes,
+      senders,
+      names,
+      explicitSenders: options.senders,
+      receiver,
+      filterTopic,
+      filterFrom,
+      targetSenderId,
+      includeBlocked: false,
+      problems,
+    });
     if (receiverSlots.length > 0) slotsByReceiver.push(receiverSlots);
   }
 

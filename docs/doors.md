@@ -268,6 +268,37 @@ with the 60-second scheduled timer remaining the guaranteed durability backstop.
 the same `(from, topic)` without blocking `courierTick()`, and relies on the
 60-second `courierScheduled()` timer as the guaranteed durability backstop.
 
+### Local Node runner and health inspection
+
+When running outside Cloudflare Workers (such as local Node development), stores
+do not receive minute Cron Triggers. `@dinkuskit/courier/store` provides an
+opt-in Node interval runner and a programmatic health snapshot helper:
+
+```ts
+import { courierHealth, startCourierRunner } from "@dinkuskit/courier/store";
+
+const runner = startCourierRunner({
+  intervalMs: 60_000, // clamped to [50, 3_600_000]
+  unref: true,        // default: true, so Node exits cleanly
+  immediate: false,   // set true to run one tick right away
+});
+
+const health = await courierHealth({ runner, inspectRuntime: true });
+await runner.stop(); // clears the timer and awaits any in-flight tick
+```
+
+- **Overlap & crash protection:** `startCourierRunner` guards ticks with an
+  `inFlight` lock so slow ticks never stack, and isolates transient runtime or
+  delivery errors so the host process never crashes. Call `runner.tick()` to
+  trigger a tick manually or `runner.health()` for synchronous timing/error state.
+- **Health inspection (`courierHealth`, `inspectCourierHealth`):**
+  `inspectCourierHealth(runtime, options)` (from `@dinkuskit/courier`) and
+  `courierHealth(options)` (from `@dinkuskit/courier/store`) report `status`
+  (`"healthy" | "degraded" | "unhealthy"`), `doors`, `pending` counts, `blocked`
+  lanes, `problems`, `wiring`, `lastTickAt`, and sanitized `lastError` summaries.
+  Neither helper calls `deliver`, advances bookmarks, writes `lastVisit`, or
+  exposes raw item payloads, secrets, or PII.
+
 ### Inventory & bidirectional sync rule
 
 Plugins that synchronize stock with an external ERP or warehouse system (such as

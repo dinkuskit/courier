@@ -80,6 +80,45 @@ export interface CourierOptions {
   kick?: boolean;
 }
 
+export type CourierHealthStatus = "healthy" | "degraded" | "unhealthy";
+
+export interface CourierLaneHealth {
+  receiver: string;
+  from: string;
+  sender: string | null;
+  topic: string;
+  state: "idle" | "pending" | "blocked" | "stalled" | "error";
+  pending: number;
+  more: boolean;
+  retryAt?: string;
+  code?: string;
+}
+
+export interface CourierHealthSnapshot {
+  status: CourierHealthStatus;
+  checkedAt: string;
+  doors: {
+    outboxes: number;
+    inboxes: number;
+  };
+  pending: {
+    items: number;
+    lanes: number;
+    more: boolean;
+  };
+  blocked: {
+    lanes: number;
+  };
+  problems: CourierProblem[];
+  wiring: SenderProblem[];
+  lanes: CourierLaneHealth[];
+}
+
+export interface CourierHealthOptions extends Pick<CourierOptions, "limits" | "senders"> {
+  /** Whether to probe installed outboxes for pending item counts (default `true`). */
+  probeOutboxes?: boolean;
+}
+
 export declare function installedPluginIds(runtime: CourierRuntime): string[];
 export declare function findDoors(
   runtime: CourierRuntime,
@@ -90,4 +129,9 @@ export declare function checkSenders(
   runtime: CourierRuntime,
   options?: Pick<CourierOptions, "senders">,
 ): Promise<SenderProblem[]>;
+/** Inspects doors, wiring, backed-off lanes, and pending backlog without delivering or exposing payloads/PII. */
+export declare function inspectCourierHealth(
+  runtime: CourierRuntime,
+  options?: CourierHealthOptions,
+): Promise<CourierHealthSnapshot>;
 export declare function runCourier(runtime: CourierRuntime, options?: CourierOptions): Promise<CourierReport>;
