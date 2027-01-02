@@ -10,7 +10,7 @@ import type {
 } from "./index.js";
 
 export interface StoreCourierOptions extends CourierOptions {
-  /** For tests: stands in for `withEmDashRuntime` from "emdash/middleware". */
+  /** Pass `withEmDashRuntime` from "emdash/middleware" in Astro server code, or a stand-in for tests. */
   withEmDashRuntime?: <T>(run: (runtime: CourierRuntime) => T | Promise<T>) => Promise<T>;
 }
 
